@@ -1,0 +1,25 @@
+Hippo Commercial & Enterprise License
+Copyright (c) 2026 Harrison Kimani. All rights reserved.
+
+This license governs all files, source code, documentation, and assets located
+within the `ee/` directory (and all subdirectories thereof) of the Hippo
+repository ("Enterprise Software").
+
+1. Ownership & Reservation of Rights
+The Enterprise Software is proprietary commercial software, NOT open-source
+software, and is NOT licensed under the Apache License, Version 2.0. All rights,
+title, and interest in and to the Enterprise Software remain exclusively with
+the copyright holder.
+
+2. Permitted Use Only Under Commercial Subscription
+You may not copy, modify, compile for production or commercial use, distribute,
+sublicense, host as a managed service, or bypass license enforcement mechanisms
+in the Enterprise Software without a valid, active commercial license agreement
+(Hippo Pro, Hippo Team, or Hippo Enterprise) executed with the copyright holder.
+
+3. Reference Inspection
+Viewing the files in `ee/` within this public repository is permitted solely for
+security evaluation and integration reference, without any grant of production,
+redistribution, or derivative-work rights.
+
+THE ENTERPRISE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.

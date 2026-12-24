@@ -1,0 +1,11 @@
+[package]
+name = "hippo-guestd"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true

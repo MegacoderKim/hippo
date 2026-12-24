@@ -1,0 +1,39 @@
+# Hippofile.toml — Declarative AI Agent Sandbox Specification
+name = "claude-agent-dev"
+guest_os = "linux"          # "linux" (unlimited parallel forks) or "macos" (max 2 concurrent per Apple SLA)
+engine = "libkrun"          # "libkrun" (<300ms HVF/KVM micro-VM) or "apple-vz" (full GUI / macOS / Rosetta 2)
+vcpus = 4
+memory_mib = 4096
+
+[workspace]
+host_path = "."
+guest_mount = "/workspace"
+mode = "cow"                # Copy-on-Write APFS clonefile / Linux reflink overlay (never mutates host raw)
+
+[network]
+default_policy = "deny"
+allow_domains = [
+    "api.anthropic.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "api.github.com",
+    "github.com",
+    "crates.io",
+    "static.crates.io",
+    "registry.npmjs.org",
+]
+
+[[secrets]]
+env_var = "ANTHROPIC_API_KEY"
+placeholder = "hippo_placeholder_anthropic_key_0001"
+inject_host = "api.anthropic.com"
+header_name = "x-api-key"
+keychain_service = "hippo.anthropic.api_key"
+
+[[secrets]]
+env_var = "GITHUB_TOKEN"
+placeholder = "hippo_placeholder_github_pat_0001"
+inject_host = "api.github.com"
+header_name = "Authorization"
+header_prefix = "Bearer "
+keychain_service = "hippo.github.pat"

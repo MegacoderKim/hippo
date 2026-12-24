@@ -1,0 +1,11 @@
+# Default owner for everything in the repository
+* @MegacoderKim
+
+# Security-critical hypervisor FFI & zero-trust secret boundaries
+/crates/hippo-vmm-sys/ @MegacoderKim
+/crates/hippo-proxy/ @MegacoderKim
+
+# Open-core licensing & commercial Enterprise Edition boundary
+/ee/ @MegacoderKim
+/LICENSE @MegacoderKim
+/LICENSING.md @MegacoderKim

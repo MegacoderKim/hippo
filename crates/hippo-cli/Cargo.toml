@@ -1,0 +1,21 @@
+[package]
+name = "hippo-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "hippo"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+hippo-core = { path = "../hippo-core" }
+hippo-vmm = { path = "../hippo-vmm" }
+hippo-snap = { path = "../hippo-snap" }
+hippo-proxy = { path = "../hippo-proxy" }
+hippo-mcp = { path = "../hippo-mcp" }

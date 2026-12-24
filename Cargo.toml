@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hippo-core",
+    "crates/hippo-vmm-sys",
+    "crates/hippo-vmm",
+    "crates/hippo-snap",
+    "crates/hippo-proxy",
+    "crates/hippo-mcp",
+    "crates/hippo-guestd",
+    "crates/hippo-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Harrison Kimani"]
+description = "AI-first virtualization and hardware-isolated agent sandbox runtime in Rust"
+repository = "https://github.com/MegacoderKim/hippo"
+homepage = "https://github.com/MegacoderKim/hippo"
+keywords = ["virtualization", "microvm", "ai-agents", "sandbox", "mcp"]
+categories = ["virtualization", "command-line-utilities", "development-tools"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+thiserror = "2.0"
+clap = { version = "4.5", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

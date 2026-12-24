@@ -1,0 +1,13 @@
+[package]
+name = "hippo-vmm"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hippo-core = { path = "../hippo-core" }
+hippo-vmm-sys = { path = "../hippo-vmm-sys" }
+serde.workspace = true
