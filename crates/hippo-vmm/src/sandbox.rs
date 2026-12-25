@@ -56,6 +56,14 @@ pub fn run_in_sandbox(
     cmd.current_dir(&branch_canon);
     cmd.env_clear();
     cmd.env("PATH", safe_path);
+    #[cfg(target_os = "windows")]
+    {
+        for win_var in ["SystemRoot", "SYSTEMROOT", "COMSPEC", "WINDIR"] {
+            if let Ok(v) = std::env::var(win_var) {
+                cmd.env(win_var, v);
+            }
+        }
+    }
     cmd.env("HOME", &sandbox_home);
     cmd.env("TMPDIR", &sandbox_tmp);
     cmd.env("TEMP", &sandbox_tmp);
