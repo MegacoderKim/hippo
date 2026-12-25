@@ -9,6 +9,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-hippo-core = { version = "0.1.0", path = "../hippo-core" }
+hippo-core = { version = "0.1.0-alpha.1", path = "../hippo-core" }
 serde.workspace = true
 serde_json.workspace = true

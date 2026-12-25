@@ -8,6 +8,7 @@
 
 [![CI](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml)
 [![Security & License Audit](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml)
+[![Release: v0.1.0-alpha.1](https://img.shields.io/badge/status-alpha%20(v0.1.0--alpha.1)-orange.svg)](https://github.com/MegacoderKim/hippo/releases/tag/v0.1.0-alpha.1)
 [![License: Open-Core](https://img.shields.io/badge/license-Apache--2.0%20%2B%20EE-blue.svg)](architecture/open-core.md)
 
 </div>

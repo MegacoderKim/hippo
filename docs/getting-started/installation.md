@@ -31,7 +31,7 @@ hippo doctor
 Expected output on macOS ARM64:
 
 ```text
-Hippo Runtime v0.1.0
+Hippo Runtime v0.1.0-alpha.1
 Architecture     : macos-aarch64
 Host VMM Backend : macOS ARM64 (Hypervisor.framework / libkrun + Virtualization.framework)
 Hardware Virt    : AVAILABLE

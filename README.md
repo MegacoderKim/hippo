@@ -12,6 +12,7 @@
   <a href="https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml"><img src="https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://megacoderkim.github.io/hippo/"><img src="https://github.com/MegacoderKim/hippo/actions/workflows/docs.yml/badge.svg" alt="Docs" /></a>
   <a href="https://github.com/MegacoderKim/hippo/actions/workflows/security.yml"><img src="https://github.com/MegacoderKim/hippo/actions/workflows/security.yml/badge.svg" alt="Security &amp; License Audit" /></a>
+  <a href="https://github.com/MegacoderKim/hippo/releases/tag/v0.1.0-alpha.1"><img src="https://img.shields.io/badge/status-alpha%20(v0.1.0--alpha.1)-orange.svg" alt="Status: Alpha" /></a>
   <a href="./LICENSING.md"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20EE-blue.svg" alt="License: Open-Core" /></a>
 </p>
 
