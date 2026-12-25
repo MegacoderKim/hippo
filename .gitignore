@@ -1,4 +1,6 @@
 /target
+/site
+/.venv
 /.hippo-state
 *.DS_Store
 *.swp

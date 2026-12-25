@@ -1,0 +1,108 @@
+# CLI Command Reference
+
+Run `hippo --help` or `hippo <subcommand> --help` for built-in usage text.
+
+---
+
+## `hippo doctor`
+
+Probes the host kernel for hardware virtualization support (`sysctl kern.hv_support` on macOS, `/dev/kvm` on Linux) and reports active Copy-on-Write filesystem drivers and guest concurrency caps.
+
+```bash
+hippo doctor
+```
+
+---
+
+## `hippo init`
+
+Inspects a project directory and synthesizes a tailored, least-privilege `Hippofile.toml`.
+
+```bash
+hippo init [--dir <PATH>] [--force]
+```
+
+- `--dir <PATH>`: Target project directory (defaults to `.`).
+- `--force`: Overwrite an existing `Hippofile.toml`.
+
+---
+
+## `hippo validate`
+
+Parses and validates a `Hippofile.toml` manifest and prints the safe dummy placeholder environment variables exposed to guests.
+
+```bash
+hippo validate [PATH]
+```
+
+- `[PATH]`: Path to manifest (defaults to `Hippofile.toml`).
+
+---
+
+## `hippo fork`
+
+Creates one or N parallel Copy-on-Write workspace branches under `.hippo-state/worktrees/`.
+
+```bash
+hippo fork [NAME] [-n|--count <N>] [-w|--workspace <DIR>]
+```
+
+- `[NAME]`: Branch name when `--count 1`, or prefix (`<NAME>-1` .. `<NAME>-<N>`) when `--count > 1` (defaults to `agent`).
+- `-n, --count <N>`: Number of parallel isolated branches (`1..=64`, defaults to `1`).
+- `-w, --workspace <DIR>`: Host workspace root (defaults to `.`).
+
+---
+
+## `hippo branches`
+
+Lists all tracked Copy-on-Write branches, native CoW status, pending change count, and worktree path.
+
+```bash
+hippo branches [-w|--workspace <DIR>]
+```
+
+---
+
+## `hippo diff`
+
+Computes a deterministic Git-style diff (`Added`, `Modified`, `Deleted`) between the host workspace and a tracked CoW branch.
+
+```bash
+hippo diff <BRANCH> [-w|--workspace <DIR>]
+```
+
+---
+
+## `hippo apply`
+
+Atomically applies changes from `<BRANCH>` back to the host workspace after verifying no modified/deleted files drifted on the host since the branch was forked.
+
+```bash
+hippo apply <BRANCH> [--force] [-w|--workspace <DIR>]
+```
+
+- `--force`: Apply even if concurrent host edits are detected.
+
+---
+
+## `hippo discard`
+
+Deletes a tracked branch's worktree under `.hippo-state/worktrees/<BRANCH>` and removes its metadata entry.
+
+```bash
+hippo discard <BRANCH> [-w|--workspace <DIR>]
+```
+
+---
+
+## `hippo mcp`
+
+Starts the live stdio MCP server or prints the JSON tool definitions.
+
+```bash
+# Run JSON-RPC 2.0 MCP server over stdin/stdout
+hippo mcp serve [-w|--workspace <DIR>] [--hippofile <PATH>]
+
+# Dump MCP tool schemas as formatted JSON
+hippo mcp tools
+```

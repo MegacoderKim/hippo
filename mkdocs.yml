@@ -1,0 +1,74 @@
+site_name: Hippo
+site_url: https://megacoderkim.github.io/hippo/
+site_description: AI-first virtualization and hardware-isolated sandbox runtime in Rust (macOS → Linux → Windows) — sub-200ms Copy-on-Write VM branching, zero-trust host secret brokering, and native MCP control.
+site_author: Harrison Kimani
+repo_name: MegacoderKim/hippo
+repo_url: https://github.com/MegacoderKim/hippo
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - 5-Minute Quickstart: getting-started/quickstart.md
+  - Guides:
+      - Hippofile.toml Specification: guides/hippofile.md
+      - Copy-on-Write Branching & Merge: guides/cow-branching.md
+      - Zero-Trust Secret Broker: guides/zero-trust-secrets.md
+      - MCP Server & Coding Agents: guides/mcp-integration.md
+  - Reference:
+      - CLI Commands: reference/cli.md
+  - Architecture:
+      - Multi-OS Rust Stack: architecture/overview.md
+      - Open-Core & Security Model: architecture/open-core.md

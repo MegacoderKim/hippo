@@ -3,8 +3,11 @@
 **AI-First Virtualization & Autonomous Agent Sandbox Runtime** — built in Rust for **macOS → Linux → Windows**.
 
 [![CI](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml)
+[![Docs](https://github.com/MegacoderKim/hippo/actions/workflows/docs.yml/badge.svg)](https://megacoderkim.github.io/hippo/)
 [![Security & License Audit](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml)
 [![License: Open-Core (Apache-2.0 + EE)](https://img.shields.io/badge/license-Apache--2.0%20%2B%20EE-blue.svg)](./LICENSING.md)
+
+**Documentation:** [https://megacoderkim.github.io/hippo/](https://megacoderkim.github.io/hippo/)
 
 ## Why Hippo?
 
@@ -17,7 +20,7 @@ Hippo brings an **OrbStack-grade developer experience** to hardware-isolated AI 
 3. **Native Model Context Protocol Server (`hippo mcp serve`)** — Built-in JSON-RPC 2.0 stdio MCP server exposing `hippo_vm_boot`, `hippo_vm_fork`, `hippo_vm_branches`, `hippo_vm_diff`, `hippo_vm_apply`, `hippo_vm_discard`, `hippo_proxy_evaluate`, and `hippo_proxy_audit`.
 4. **Portable Multi-OS Rust Core** — `#![forbid(unsafe_code)]` enforced by compiler lints and CI across all safe workspace crates, isolating OS FFI inside the thin, manually audited `hippo-vmm-sys` crate (`libkrun` + Apple `Virtualization.framework` on macOS; `KVM` on Linux; `WHPX` / `OpenVMM` on Windows).
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the full multi-OS design.
+See [https://megacoderkim.github.io/hippo/architecture/overview/](https://megacoderkim.github.io/hippo/architecture/overview/) ([docs/architecture/overview.md](./docs/architecture/overview.md)) for the full multi-OS design.
 
 ## Workspace Layout
 

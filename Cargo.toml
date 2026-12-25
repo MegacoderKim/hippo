@@ -18,7 +18,8 @@ license = "Apache-2.0"
 authors = ["Harrison Kimani"]
 description = "AI-first virtualization and hardware-isolated agent sandbox runtime in Rust"
 repository = "https://github.com/MegacoderKim/hippo"
-homepage = "https://github.com/MegacoderKim/hippo"
+homepage = "https://megacoderkim.github.io/hippo/"
+documentation = "https://megacoderkim.github.io/hippo/"
 keywords = ["virtualization", "microvm", "ai-agents", "sandbox", "mcp"]
 categories = ["virtualization", "command-line-utilities", "development-tools"]
 
