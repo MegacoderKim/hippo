@@ -6,7 +6,10 @@ on:
   pull_request:
     branches: [main]
 
-# Least-privilege GITHUB_TOKEN permissions for public open-core repository
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -14,22 +17,57 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-and-test:
-    name: Rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
+  guardrails:
+    name: Format, Open-Core & Unsafe Boundary Guard
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
+          components: rustfmt
+      - name: Verify Rust formatting
         run: cargo fmt --all -- --check
-      - name: Run Clippy lints
+      - name: Enforce Open-Core boundary (Apache-2.0 crates must never depend on ee/)
+        run: |
+          if grep -rn '\.\./ee' crates/; then
+            echo "ERROR: Open-source crates under crates/ must not depend on proprietary ee/ modules."
+            exit 1
+          fi
+      - name: Enforce unsafe FFI isolation strictly inside crates/hippo-vmm-sys
+        run: |
+          for toml in crates/*/Cargo.toml; do
+            crate_dir=$(dirname "$toml")
+            if [ "$crate_dir" != "crates/hippo-vmm-sys" ]; then
+              if ! grep -q 'workspace = true' "$toml"; then
+                echo "ERROR: $toml must inherit workspace lints (unsafe_code = 'forbid')"
+                exit 1
+              fi
+            fi
+          done
+          if grep -rnw 'unsafe' crates/ --exclude-dir=hippo-vmm-sys; then
+            echo "ERROR: unsafe keyword found outside crates/hippo-vmm-sys!"
+            exit 1
+          fi
+
+  test-matrix:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy lints (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run workspace unit tests
+      - name: Workspace unit tests
         run: cargo test --workspace
+      - name: CLI & MCP smoke checks
+        run: |
+          cargo run -p hippo-cli -- doctor
+          cargo run -p hippo-cli -- validate Hippofile.toml
+          cargo run -p hippo-cli -- mcp tools

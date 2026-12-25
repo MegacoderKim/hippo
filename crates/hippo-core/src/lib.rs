@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 use thiserror::Error;
 
@@ -14,6 +15,8 @@ pub enum HippoError {
     },
     #[error("invalid Hippofile TOML: {0}")]
     TomlParse(#[from] toml::de::Error),
+    #[error("invalid Hippofile TOML serialization: {0}")]
+    TomlSerialize(#[from] toml::ser::Error),
     #[error("validation error: {0}")]
     Validation(String),
     #[error("platform limit exceeded: {0}")]
@@ -106,6 +109,110 @@ impl Hippofile {
         Ok(spec)
     }
 
+    pub fn to_toml_pretty(&self) -> Result<String, HippoError> {
+        self.validate()?;
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Deterministically inspects a project directory to synthesize a least-privilege `Hippofile`
+    /// tailored to the detected languages, package registries, and OS requirements.
+    pub fn synthesize_for_project(project_dir: impl AsRef<Path>) -> Self {
+        let dir = project_dir.as_ref();
+        let raw_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("hippo-sandbox");
+        let sanitized: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let name = if sanitized.trim_matches('-').is_empty() {
+            "hippo-sandbox".to_string()
+        } else {
+            sanitized.trim_matches('-').to_string()
+        };
+
+        let mut domains: BTreeSet<String> = [
+            "api.anthropic.com",
+            "api.openai.com",
+            "generativelanguage.googleapis.com",
+            "api.github.com",
+            "github.com",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        if dir.join("Cargo.toml").exists() {
+            domains.insert("crates.io".into());
+            domains.insert("static.crates.io".into());
+            domains.insert("index.crates.io".into());
+        }
+        if dir.join("package.json").exists() {
+            domains.insert("registry.npmjs.org".into());
+        }
+        if dir.join("pyproject.toml").exists() || dir.join("requirements.txt").exists() {
+            domains.insert("pypi.org".into());
+            domains.insert("files.pythonhosted.org".into());
+        }
+        if dir.join("go.mod").exists() {
+            domains.insert("proxy.golang.org".into());
+            domains.insert("sum.golang.org".into());
+        }
+
+        let needs_macos_guest = has_xcode_project(dir);
+        let (guest_os, engine, memory_mib) = if needs_macos_guest {
+            (GuestOs::Macos, VmmEngine::AppleVz, 8192)
+        } else if cfg!(target_os = "linux") {
+            (GuestOs::Linux, VmmEngine::Kvm, 4096)
+        } else if cfg!(target_os = "windows") {
+            (GuestOs::Linux, VmmEngine::Whpx, 4096)
+        } else {
+            (GuestOs::Linux, VmmEngine::Libkrun, 4096)
+        };
+
+        Self {
+            name,
+            guest_os,
+            engine,
+            vcpus: 4,
+            memory_mib,
+            workspace: WorkspaceConfig {
+                host_path: ".".into(),
+                guest_mount: "/workspace".into(),
+                mode: WorkspaceMode::Cow,
+            },
+            network: NetworkPolicy {
+                default_policy: EgressDefault::Deny,
+                allow_domains: domains.into_iter().collect(),
+            },
+            secrets: vec![
+                SecretRule {
+                    env_var: "ANTHROPIC_API_KEY".into(),
+                    placeholder: "hippo_placeholder_anthropic_key_0001".into(),
+                    inject_host: "api.anthropic.com".into(),
+                    header_name: "x-api-key".into(),
+                    header_prefix: None,
+                    keychain_service: "hippo.anthropic.api_key".into(),
+                },
+                SecretRule {
+                    env_var: "GITHUB_TOKEN".into(),
+                    placeholder: "hippo_placeholder_github_pat_0001".into(),
+                    inject_host: "api.github.com".into(),
+                    header_name: "Authorization".into(),
+                    header_prefix: Some("Bearer ".into()),
+                    keychain_service: "hippo.github.pat".into(),
+                },
+            ],
+        }
+    }
+
     pub fn validate(&self) -> Result<(), HippoError> {
         if self.name.trim().is_empty() {
             return Err(HippoError::Validation(
@@ -150,6 +257,21 @@ impl Hippofile {
         }
         Ok(())
     }
+}
+
+fn has_xcode_project(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            if ext == "xcodeproj" || ext == "xcworkspace" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -200,5 +322,26 @@ mod tests {
             allow_domains = []
         "#;
         assert!(Hippofile::parse(raw).is_err());
+    }
+
+    #[test]
+    fn synthesizes_project_hippofile_with_detected_registries() {
+        let tmp = std::env::temp_dir().join(format!("hippo-synth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(tmp.join("package.json"), "{}\n").unwrap();
+
+        let spec = Hippofile::synthesize_for_project(&tmp);
+        spec.validate().unwrap();
+        assert!(spec.network.allow_domains.iter().any(|d| d == "crates.io"));
+        assert!(spec
+            .network
+            .allow_domains
+            .iter()
+            .any(|d| d == "registry.npmjs.org"));
+        assert!(!spec.network.allow_domains.iter().any(|d| d == "pypi.org"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

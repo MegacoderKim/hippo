@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a defect in Hippo CLI, CoW branching, VMM backends, or MCP tools
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: host_os
+    attributes:
+      label: Host Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (x86_64 / ARM64)
+        - Windows (WHPX)
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `hippo doctor`
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Expected Behavior
+    validations:
+      required: true

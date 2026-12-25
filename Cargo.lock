@@ -126,6 +126,7 @@ dependencies = [
  "hippo-proxy",
  "hippo-snap",
  "hippo-vmm",
+ "hippo-vmm-sys",
  "serde_json",
 ]
 
@@ -149,6 +150,10 @@ dependencies = [
 name = "hippo-mcp"
 version = "0.1.0"
 dependencies = [
+ "hippo-core",
+ "hippo-proxy",
+ "hippo-snap",
+ "hippo-vmm",
  "serde",
  "serde_json",
 ]
@@ -167,6 +172,8 @@ version = "0.1.0"
 dependencies = [
  "hippo-vmm-sys",
  "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@ name = "hippo-vmm-sys"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license.workspace = true
 # NOTE: hippo-vmm-sys is the ONLY crate in the workspace that opts out of
 # `unsafe_code = "forbid"` so all OS hypervisor & filesystem FFI stays isolated
 # in <500 auditable lines of code.

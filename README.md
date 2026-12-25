@@ -2,6 +2,8 @@
 
 **AI-First Virtualization & Autonomous Agent Sandbox Runtime** — built in Rust for **macOS → Linux → Windows**.
 
+[![CI](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml)
+[![Security & License Audit](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml)
 [![License: Open-Core (Apache-2.0 + EE)](https://img.shields.io/badge/license-Apache--2.0%20%2B%20EE-blue.svg)](./LICENSING.md)
 
 ## Why Hippo?
@@ -10,10 +12,10 @@ Autonomous coding agents (Claude Code, Codex, Cursor, Antigravity) and computer-
 
 Hippo brings an **OrbStack-grade developer experience** to hardware-isolated AI sandboxes:
 
-1. **Sub-200ms Copy-on-Write VM Branching (`hippo fork`)** — Uses native macOS APFS `clonefile(2)` and Linux `FICLONE` reflinks + RAM state checkpoints so parallel agents can race across isolated OS branches and return clean filesystem diffs (`hippo diff`).
-2. **Zero-Trust Host Credential Broker (`hippo-proxy`)** — Raw API keys and cloud tokens never enter guest RAM. Guests receive dummy placeholder tokens (`hippo_placeholder_*`), and `hippo-proxy` injects real credentials from the host Keychain at the outbound TLS boundary only for allowlisted domains.
-3. **Native `virtio-vsock` MCP & Computer-Use Control Plane (`hippo-mcp`)** — Out-of-the-box Model Context Protocol tools (`hippo_vm_fork`, `hippo_vm_exec`, `hippo_vm_diff`, `hippo_vm_capture`, `hippo_proxy_audit`).
-4. **Portable Multi-OS Rust Core** — `#![forbid(unsafe_code)]` enforced across all safe workspace crates, isolating OS FFI inside the thin, manually audited `hippo-vmm-sys` crate (`libkrun` + Apple `Virtualization.framework` on macOS; `KVM` on Linux; `WHPX` / `OpenVMM` on Windows).
+1. **Sub-200ms Copy-on-Write VM Branching (`hippo fork -n 4`)** — Uses native macOS APFS `clonefile(2)` and Linux `FICLONE` `ioctl` reflinks + baseline content hashes so parallel agents can race across isolated OS branches, preview diffs (`hippo diff`), and merge safely with **3-way host-drift conflict checks** (`hippo apply`).
+2. **Zero-Trust Host Credential Broker (`hippo-proxy`)** — Raw API keys and cloud tokens live strictly in macOS Keychain / host vault memory and never enter guest RAM. Guests receive dummy placeholder tokens (`hippo_placeholder_*`), and `hippo-proxy` injects real credentials at the outbound HTTP/TLS boundary only for allowlisted domains.
+3. **Native Model Context Protocol Server (`hippo mcp serve`)** — Built-in JSON-RPC 2.0 stdio MCP server exposing `hippo_vm_boot`, `hippo_vm_fork`, `hippo_vm_branches`, `hippo_vm_diff`, `hippo_vm_apply`, `hippo_vm_discard`, `hippo_proxy_evaluate`, and `hippo_proxy_audit`.
+4. **Portable Multi-OS Rust Core** — `#![forbid(unsafe_code)]` enforced by compiler lints and CI across all safe workspace crates, isolating OS FFI inside the thin, manually audited `hippo-vmm-sys` crate (`libkrun` + Apple `Virtualization.framework` on macOS; `KVM` on Linux; `WHPX` / `OpenVMM` on Windows).
 
 See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the full multi-OS design.
 
@@ -21,34 +23,53 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the full multi-OS design.
 
 | Path | License | Unsafe Allowed? | Responsibility |
 | :--- | :---: | :---: | :--- |
-| `crates/hippo-core` | Apache-2.0 | No (`forbid`) | `Hippofile.toml` schema, validation, VM state & security policy types |
-| `crates/hippo-vmm-sys` | Apache-2.0 | **Audited FFI only** | Thin OS bindings: macOS APFS `clonefile(2)` syscall, `libkrun` / Apple VZ / KVM / WHPX hooks |
+| `crates/hippo-core` | Apache-2.0 | No (`forbid`) | `Hippofile.toml` schema, project synthesizer (`hippo init`), security validation |
+| `crates/hippo-vmm-sys` | Apache-2.0 | **Audited FFI only** | Thin OS bindings: macOS APFS `clonefile(2)` & `kern.hv_support`, Linux `FICLONE` & `/dev/kvm` |
 | `crates/hippo-vmm` | Apache-2.0 | No (`forbid`) | Safe `VmBackend` trait, lifecycle scheduler, Apple 2-macOS-guest SLA admission guard |
-| `crates/hippo-snap` | Apache-2.0 | No (`forbid`) | Instant CoW workspace/image branching, diff calculation, and selective host merge |
-| `crates/hippo-proxy` | Apache-2.0 | No (`forbid`) | Domain egress allowlist enforcement, host-side secret header injection & audit log |
-| `crates/hippo-mcp` | Apache-2.0 | No (`forbid`) | Model Context Protocol (MCP) JSON-RPC 2.0 tool definitions and dispatcher |
+| `crates/hippo-snap` | Apache-2.0 | No (`forbid`) | Persistent CoW `BranchStore`, N-way branching, diffing, and 3-way conflict-safe merge |
+| `crates/hippo-proxy` | Apache-2.0 | No (`forbid`) | Domain egress allowlist, macOS Keychain vault loader, HTTP header secret injection & audit |
+| `crates/hippo-mcp` | Apache-2.0 | No (`forbid`) | Live JSON-RPC 2.0 stdio MCP server and tool dispatcher |
 | `crates/hippo-guestd` | Apache-2.0 | No (`forbid`) | Lightweight guest agent protocol over `virtio-vsock` (PTY exec, a11y tree, frame capture) |
-| `crates/hippo-cli` | Apache-2.0 | No (`forbid`) | `hippo` CLI (`doctor`, `validate`, `fork`, `diff`, `mcp-tools`) |
+| `crates/hippo-cli` | Apache-2.0 | No (`forbid`) | `hippo` CLI (`init`, `doctor`, `validate`, `fork`, `branches`, `diff`, `apply`, `discard`, `mcp`) |
 | `ee/` | Commercial ([ee/LICENSE](./ee/LICENSE)) | No (`forbid`) | Enterprise MDM control plane, SAML/SSO, SIEM audit streaming, Team OCI registry & Pro UI |
 
 ## Quickstart
 
 ```bash
-# Run full test suite (exercises native APFS Copy-on-Write branching & zero-trust proxy rules)
+# Run full workspace test suite
 cargo test --workspace
 
-# Inspect host hypervisor & APFS capabilities
+# Probe host hypervisor (Hypervisor.framework / KVM / WHPX) & CoW filesystem readiness
 cargo run -p hippo-cli -- doctor
 
-# Validate Hippofile.toml security & resource rules
-cargo run -p hippo-cli -- validate Hippofile.toml
+# Auto-synthesize a least-privilege Hippofile.toml for any repository
+cargo run -p hippo-cli -- init --dir /path/to/your/repo
 
-# List built-in MCP server tools exposed to AI orchestrators
-cargo run -p hippo-cli -- mcp-tools
+# Fork 4 parallel Copy-on-Write agent workspace branches, inspect diffs, and apply or discard
+cargo run -p hippo-cli -- fork attempt -n 4
+cargo run -p hippo-cli -- branches
+cargo run -p hippo-cli -- diff attempt-1
+cargo run -p hippo-cli -- apply attempt-1
+cargo run -p hippo-cli -- discard attempt-2
+```
+
+## Connecting AI Coding Agents via MCP
+
+Point Claude Code, Cursor, Codex, or Antigravity at `hippo mcp serve`:
+
+```json
+{
+  "mcpServers": {
+    "hippo": {
+      "command": "hippo",
+      "args": ["mcp", "serve", "--workspace", "."]
+    }
+  }
+}
 ```
 
 ## Open-Core Licensing
 
 Hippo follows an **Open-Core** model—see [LICENSING.md](./LICENSING.md) for details:
-- Everything outside `ee/` is open source under the **[Apache License 2.0](./LICENSE)** so developers and security teams can freely inspect, run, and audit the hypervisor boundary, guest agent, `Hippofile` format, and zero-trust secret broker.
+- Everything outside `ee/` is open source under the **[Apache License 2.0](./LICENSE)** ([`LICENSE-APACHE`](./LICENSE-APACHE)) so developers and security teams can freely inspect, run, and audit the hypervisor boundary, guest agent, `Hippofile` format, and zero-trust secret broker.
 - Everything inside [`ee/`](./ee/) is proprietary software governed by the **[Hippo Commercial License](./ee/LICENSE)**.

@@ -3,6 +3,7 @@ name = "hippo-snap"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true
@@ -10,3 +11,5 @@ workspace = true
 [dependencies]
 hippo-vmm-sys = { path = "../hippo-vmm-sys" }
 serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

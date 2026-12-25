@@ -1,6 +1,7 @@
 use hippo_core::{EgressDefault, Hippofile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EgressDecision {
@@ -25,6 +26,51 @@ pub struct AuditEvent {
     pub reason: String,
 }
 
+/// Loads real secrets strictly on the host side (macOS Keychain via `/usr/bin/security`
+/// or `HIPPO_HOST_SECRET_<ENV_VAR>` host environment variables for Linux/CI).
+pub fn load_host_vault(spec: &Hippofile) -> HashMap<String, String> {
+    let mut vault = HashMap::new();
+    for rule in &spec.secrets {
+        let env_override_key = format!("HIPPO_HOST_SECRET_{}", rule.env_var);
+        if let Ok(val) = std::env::var(&env_override_key) {
+            if !val.trim().is_empty() {
+                vault.insert(rule.keychain_service.clone(), val);
+                continue;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(kc_secret) = query_macos_keychain(&rule.keychain_service) {
+                vault.insert(rule.keychain_service.clone(), kc_secret);
+            }
+        }
+    }
+    vault
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_keychain(service: &str) -> Option<String> {
+    let output = Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let secret = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if secret.is_empty() {
+        None
+    } else {
+        Some(secret)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+fn _unused_command_import_guard() {
+    let _ = std::any::type_name::<Command>();
+}
+
 /// Host-side Zero-Trust Egress & Credential Broker.
 /// Real secrets live strictly in `host_vault` on the host and never enter guest RAM.
 pub struct ZeroTrustBroker {
@@ -42,6 +88,11 @@ impl ZeroTrustBroker {
         }
     }
 
+    pub fn from_system_vault(spec: Hippofile) -> Self {
+        let vault = load_host_vault(&spec);
+        Self::new(spec, vault)
+    }
+
     /// Environment variables safe to pass into the guest VM (dummy placeholders only).
     pub fn guest_safe_env(&self) -> Vec<(String, String)> {
         self.spec
@@ -55,13 +106,15 @@ impl ZeroTrustBroker {
         &self.audit_log
     }
 
-    /// Evaluates an outbound HTTPS request from `vm_id` to `target_host` carrying `outbound_payload_or_headers`.
+    /// Evaluates an outbound HTTPS request from `vm_id` to `target_host` carrying `outbound_material`.
     pub fn evaluate_egress(
         &mut self,
         vm_id: &str,
         target_host: &str,
         outbound_material: &str,
     ) -> EgressDecision {
+        let normalized_host = target_host.split(':').next().unwrap_or(target_host).trim();
+
         let domain_allowed = match self.spec.network.default_policy {
             EgressDefault::Allow => true,
             EgressDefault::Deny => self
@@ -69,39 +122,39 @@ impl ZeroTrustBroker {
                 .network
                 .allow_domains
                 .iter()
-                .any(|d| d.eq_ignore_ascii_case(target_host)),
+                .any(|d| d.eq_ignore_ascii_case(normalized_host)),
         };
 
         if !domain_allowed {
             self.audit_log.push(AuditEvent {
                 vm_id: vm_id.into(),
-                target_host: target_host.into(),
+                target_host: normalized_host.into(),
                 allowed: false,
                 secret_injected: None,
                 reason: "domain not in network.allow_domains".into(),
             });
             return EgressDecision::BlockedDomain {
-                host: target_host.into(),
+                host: normalized_host.into(),
             };
         }
 
         // Check if guest sent a placeholder token to the WRONG allowlisted domain (exfiltration prevention)
         for rule in &self.spec.secrets {
             if outbound_material.contains(&rule.placeholder)
-                && !rule.inject_host.eq_ignore_ascii_case(target_host)
+                && !rule.inject_host.eq_ignore_ascii_case(normalized_host)
             {
                 self.audit_log.push(AuditEvent {
                     vm_id: vm_id.into(),
-                    target_host: target_host.into(),
+                    target_host: normalized_host.into(),
                     allowed: false,
                     secret_injected: None,
                     reason: format!(
                         "blocked placeholder for {} sent to unauthorized host {}",
-                        rule.env_var, target_host
+                        rule.env_var, normalized_host
                     ),
                 });
                 return EgressDecision::BlockedSecretExfiltrationAttempt {
-                    host: target_host.into(),
+                    host: normalized_host.into(),
                     env_var: rule.env_var.clone(),
                 };
             }
@@ -109,7 +162,7 @@ impl ZeroTrustBroker {
 
         // Inject real secret from host vault ONLY when talking to the pinned inject_host
         for rule in &self.spec.secrets {
-            if rule.inject_host.eq_ignore_ascii_case(target_host)
+            if rule.inject_host.eq_ignore_ascii_case(normalized_host)
                 && outbound_material.contains(&rule.placeholder)
             {
                 if let Some(real_secret) = self.host_vault.get(&rule.keychain_service) {
@@ -117,7 +170,7 @@ impl ZeroTrustBroker {
                     let val = format!("{prefix}{real_secret}");
                     self.audit_log.push(AuditEvent {
                         vm_id: vm_id.into(),
-                        target_host: target_host.into(),
+                        target_host: normalized_host.into(),
                         allowed: true,
                         secret_injected: Some(rule.env_var.clone()),
                         reason: "host-side credential injected".into(),
@@ -131,7 +184,7 @@ impl ZeroTrustBroker {
 
         self.audit_log.push(AuditEvent {
             vm_id: vm_id.into(),
-            target_host: target_host.into(),
+            target_host: normalized_host.into(),
             allowed: true,
             secret_injected: None,
             reason: "allowlisted egress".into(),
@@ -140,14 +193,49 @@ impl ZeroTrustBroker {
             injected_header: None,
         }
     }
+
+    /// Rewrites an outbound HTTP header block in-memory on the host, replacing dummy guest
+    /// placeholder tokens with real host vault credentials only after passing egress checks.
+    pub fn rewrite_http_headers(
+        &mut self,
+        vm_id: &str,
+        target_host: &str,
+        raw_headers: &str,
+    ) -> Result<String, EgressDecision> {
+        match self.evaluate_egress(vm_id, target_host, raw_headers) {
+            EgressDecision::Allowed {
+                injected_header: Some((header_name, full_secret_val)),
+            } => {
+                let mut out_lines = Vec::new();
+                let mut replaced = false;
+                for line in raw_headers.lines() {
+                    if let Some((k, _)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case(&header_name) {
+                            out_lines.push(format!("{header_name}: {full_secret_val}"));
+                            replaced = true;
+                            continue;
+                        }
+                    }
+                    out_lines.push(line.to_string());
+                }
+                if !replaced {
+                    out_lines.push(format!("{header_name}: {full_secret_val}"));
+                }
+                Ok(out_lines.join("\r\n"))
+            }
+            EgressDecision::Allowed {
+                injected_header: None,
+            } => Ok(raw_headers.to_string()),
+            blocked => Err(blocked),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn injects_secret_on_pinned_host_and_blocks_exfiltration_to_other_hosts() {
+    fn test_broker() -> ZeroTrustBroker {
         let raw = r#"
             name = "sec-test"
             guest_os = "linux"
@@ -171,17 +259,20 @@ mod tests {
         let spec = Hippofile::parse(raw).unwrap();
         let mut vault = HashMap::new();
         vault.insert("hippo.ant".into(), "sk-ant-REAL-HOST-SECRET".into());
-        let mut broker = ZeroTrustBroker::new(spec, vault);
+        ZeroTrustBroker::new(spec, vault)
+    }
 
-        // 1. Disallowed domain is blocked
+    #[test]
+    fn injects_secret_on_pinned_host_and_blocks_exfiltration_to_other_hosts() {
+        let mut broker = test_broker();
+
         assert_eq!(
-            broker.evaluate_egress("vm-1", "evil.example.com", "GET /"),
+            broker.evaluate_egress("vm-1", "evil.example.com:443", "GET /"),
             EgressDecision::BlockedDomain {
                 host: "evil.example.com".into()
             }
         );
 
-        // 2. Sending placeholder to a different allowlisted host is blocked
         assert_eq!(
             broker.evaluate_egress("vm-1", "github.com", "hippo_placeholder_ant_123"),
             EgressDecision::BlockedSecretExfiltrationAttempt {
@@ -190,11 +281,10 @@ mod tests {
             }
         );
 
-        // 3. Valid call to api.anthropic.com swaps in real host secret
         assert_eq!(
             broker.evaluate_egress(
                 "vm-1",
-                "api.anthropic.com",
+                "api.anthropic.com:443",
                 "x-api-key: hippo_placeholder_ant_123"
             ),
             EgressDecision::Allowed {
@@ -202,5 +292,16 @@ mod tests {
             }
         );
         assert_eq!(broker.audit_events().len(), 3);
+    }
+
+    #[test]
+    fn rewrites_http_headers_without_exposing_placeholder_upstream() {
+        let mut broker = test_broker();
+        let guest_req = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: hippo_placeholder_ant_123";
+        let rewritten = broker
+            .rewrite_http_headers("vm-1", "api.anthropic.com", guest_req)
+            .unwrap();
+        assert!(rewritten.contains("x-api-key: sk-ant-REAL-HOST-SECRET"));
+        assert!(!rewritten.contains("hippo_placeholder_ant_123"));
     }
 }
