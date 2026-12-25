@@ -9,7 +9,6 @@ use hippo_proxy::ZeroTrustBroker;
 use hippo_snap::BranchStore;
 use hippo_vmm::sandbox::{run_in_sandbox, SandboxExecConfig};
 use std::fs;
-use std::io::{self, BufRead};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -429,6 +428,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 SecretCommands::Set { service } => {
                     #[cfg(target_os = "macos")]
                     {
+                        use std::io::{self, BufRead};
                         eprint!("Paste secret for macOS Keychain service '{service}' (followed by Enter): ");
                         let mut line = String::new();
                         io::stdin().lock().read_line(&mut line)?;
@@ -441,7 +441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        let _ = (service, io::stdin());
+                        let _ = service;
                         return Err(
                         "Keychain storage helper is macOS-specific; set HIPPO_HOST_SECRET_<ENV_VAR> on Linux/Windows."
                             .into(),
