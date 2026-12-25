@@ -20,7 +20,8 @@ jobs:
     name: Supply-Chain Advisories & Open-Core License Compliance
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: check advisories bans licenses sources
+          command: check
+          arguments: advisories bans licenses sources
