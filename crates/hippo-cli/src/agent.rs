@@ -543,6 +543,8 @@ mod tests {
                 );
                 sock.write_all(hdr.as_bytes()).unwrap();
                 sock.write_all(&bytes).unwrap();
+                let _ = sock.flush();
+                let _ = sock.shutdown(std::net::Shutdown::Write);
             }
         });
 
