@@ -1,7 +1,7 @@
 # Hippofile.toml — Declarative AI Agent Sandbox Specification
-name = "claude-agent-dev"
-guest_os = "linux"          # "linux" (unlimited parallel forks) or "macos" (max 2 concurrent per Apple SLA)
-engine = "libkrun"          # "libkrun" (<300ms HVF/KVM micro-VM) or "apple-vz" (full GUI / macOS / Rosetta 2)
+name = "agent-sandbox"
+guest_os = "linux"          # "linux" (unlimited parallel forks) or "macos" (max 2 concurrent host kernel limit)
+engine = "libkrun"          # "libkrun" (<300ms HVF/KVM micro-VM) or "macos-vz" (full GUI / macOS / x86_64 translation)
 vcpus = 4
 memory_mib = 4096
 
@@ -13,27 +13,25 @@ mode = "cow"                # Copy-on-Write APFS clonefile / Linux reflink overl
 [network]
 default_policy = "deny"
 allow_domains = [
-    "api.anthropic.com",
-    "api.openai.com",
-    "generativelanguage.googleapis.com",
-    "api.github.com",
-    "github.com",
+    "api.ai-provider.example",
+    "git.provider.example",
     "crates.io",
     "static.crates.io",
+    "index.crates.io",
     "registry.npmjs.org",
 ]
 
 [[secrets]]
-env_var = "ANTHROPIC_API_KEY"
-placeholder = "hippo_placeholder_anthropic_key_0001"
-inject_host = "api.anthropic.com"
+env_var = "AI_API_KEY"
+placeholder = "hippo_placeholder_ai_api_key_0001"
+inject_host = "api.ai-provider.example"
 header_name = "x-api-key"
-keychain_service = "hippo.anthropic.api_key"
+keychain_service = "hippo.ai.api_key"
 
 [[secrets]]
-env_var = "GITHUB_TOKEN"
-placeholder = "hippo_placeholder_github_pat_0001"
-inject_host = "api.github.com"
+env_var = "GIT_TOKEN"
+placeholder = "hippo_placeholder_git_token_0001"
+inject_host = "git.provider.example"
 header_name = "Authorization"
 header_prefix = "Bearer "
-keychain_service = "hippo.github.pat"
+keychain_service = "hippo.git.token"

@@ -16,12 +16,12 @@ pub struct McpToolSpec {
 }
 
 /// Canonical MCP tools exposed by `hippo mcp serve` so external AI coding & computer-use agents
-/// (Claude Code, Codex, Cursor, Antigravity) can fork, diff, merge, and audit sandboxes over stdio.
+/// can fork, diff, merge, and audit sandboxes over stdio.
 pub fn builtin_mcp_tools() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
             name: "hippo_vm_boot",
-            description: "Boot and register a hardware-isolated Hippo sandbox VM from Hippofile.toml (enforces Apple's 2-VM macOS guest SLA limit).",
+            description: "Boot and register a hardware-isolated Hippo sandbox VM from Hippofile.toml (enforces the 2-VM macOS guest host kernel limit).",
             input_schema: json!({
                 "type": "object",
                 "properties": {},

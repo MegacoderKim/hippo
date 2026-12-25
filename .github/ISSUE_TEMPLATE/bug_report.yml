@@ -7,8 +7,8 @@ body:
     attributes:
       label: Host Operating System
       options:
-        - macOS (Apple Silicon)
-        - macOS (Intel)
+        - macOS (ARM64)
+        - macOS (x86_64)
         - Linux (x86_64 / ARM64)
         - Windows (WHPX)
     validations:

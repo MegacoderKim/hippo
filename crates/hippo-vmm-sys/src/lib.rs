@@ -160,7 +160,7 @@ pub fn probe_host_capabilities() -> HostCapabilities {
         HostCapabilities {
             os_arch: "macos-aarch64",
             backend_summary:
-                "macOS Apple Silicon (Hypervisor.framework / libkrun + Virtualization.framework)",
+                "macOS ARM64 (Hypervisor.framework / libkrun + Virtualization.framework)",
             hardware_virt_available: macos_ffi::hypervisor_framework_supported(),
             native_cow_fs: "APFS clonefile(2)",
         }

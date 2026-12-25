@@ -8,8 +8,8 @@ Hippo is designed to ship **macOS first, Linux second, and Windows third** witho
 flowchart TB
     subgraph L1["1. Clients, Developers & AI Orchestrators (Host User Space)"]
         CLI["hippo CLI & Pro Desktop UI\n(init, fork -n, diff, apply, PiP View)"]
-        Agents["External AI Agents\n(Claude Code, Codex, Cursor, Antigravity)"]
-        MDM["Enterprise Security Plane (ee/)\n(MDM Policy, SAML, SIEM Audit Stream)"]
+        Agents["External AI Agents\n(MCP-Compatible CLI, IDE & Computer-Use Agents)"]
+        MDM["Enterprise Security Plane (ee/)\n(MDM Policy, SAML/OIDC, SIEM Audit Stream)"]
     end
 
     subgraph L2["2. Portable Safe Rust Control Plane (#![forbid(unsafe_code)])"]
@@ -20,7 +20,7 @@ flowchart TB
     end
 
     subgraph L3["3. hippo-vmm-sys — Audited Native FFI Boundary"]
-        Mac["macOS (Phase 1)\nlibkrun (HVF <300ms Linux) + Apple Virtualization.fw\nAPFS clonefile(2) + sysctl kern.hv_support"]
+        Mac["macOS (Phase 1)\nlibkrun (HVF <300ms Linux) + Virtualization.framework\nAPFS clonefile(2) + sysctl kern.hv_support"]
         Lin["Linux (Phase 2)\n/dev/kvm + libkrun / rust-vmm\nFICLONE ioctl reflinks + Rust virtiofsd"]
         Win["Windows (Phase 3)\nWHPX / HCS + OpenVMM Rust Crates"]
     end
@@ -54,9 +54,9 @@ flowchart TB
 | :--- | :---: | :--- |
 | `crates/hippo-core` | Enforced | `Hippofile.toml` parser, validator, and codebase environment synthesizer |
 | `crates/hippo-vmm-sys` | *Audited FFI only* | Darwin `clonefile(2)` & `sysctlbyname`, Linux `FICLONE` `ioctl` & `/dev/kvm`, VMM C/ObjC bindings |
-| `crates/hippo-vmm` | Enforced | Safe `VmBackend` trait, `virtio-vsock` CID allocator, Apple 2-macOS-guest SLA admission scheduler |
+| `crates/hippo-vmm` | Enforced | Safe `VmBackend` trait, `virtio-vsock` CID allocator, 2-macOS-guest host admission scheduler |
 | `crates/hippo-snap` | Enforced | `.hippo-state` Copy-on-Write `BranchStore`, baseline FNV-1a hashing, diffing, and 3-way conflict check |
-| `crates/hippo-proxy` | Enforced | Default-deny domain allowlist, macOS Keychain secret lookup, HTTP header injection, audit trail |
+| `crates/hippo-proxy` | Enforced | Default-deny domain allowlist, host keychain secret lookup, HTTP header injection, audit trail |
 | `crates/hippo-mcp` | Enforced | Model Context Protocol JSON-RPC 2.0 server and redacted tool dispatcher |
 | `crates/hippo-guestd` | Enforced | In-guest `virtio-vsock` protocol types (`Ping`, `Exec`, `AccessibilitySnapshot`, `CaptureFramePng`) |
 | `crates/hippo-cli` | Enforced | User-facing `hippo` binary |
@@ -65,6 +65,6 @@ flowchart TB
 
 ## Phased Multi-OS Roadmap
 
-1. **Phase 0–1 (macOS Apple Silicon Beachhead):** Dual-engine `libkrun` (<300ms Linux micro-VMs) + Apple `Virtualization.framework` (macOS/Xcode guests & Metal GUI capture), APFS `clonefile(2)` parallel branching, macOS Keychain secret proxy, and Tauri v2 menubar + PiP viewer.
+1. **Phase 0–1 (macOS ARM64 Beachhead):** Dual-engine `libkrun` (<300ms Linux micro-VMs) + `Virtualization.framework` (native macOS guests & Metal display capture), APFS `clonefile(2)` parallel branching, host keychain secret proxy, and lightweight desktop menubar + Picture-in-Picture viewer.
 2. **Phase 2 (Linux KVM & CI Parity):** `/dev/kvm` backend + `FICLONE` reflinks / `overlayfs` + Rust `virtiofsd` so identical `Hippofile.toml` manifests execute on bare-metal Linux CI runners, plus shared Team OCI golden VM snapshots.
-3. **Phase 3 (Enterprise Control Plane & Windows WHPX):** Jamf/Kandji/Intune MDM policy enforcement, SIEM/SOC2 immutable agent audit streaming, and Windows `WHPX` / `OpenVMM` host support.
+3. **Phase 3 (Enterprise Control Plane & Windows WHPX):** Enterprise MDM policy enforcement, SIEM/SOC2 immutable agent audit streaming, and Windows `WHPX` / `OpenVMM` host support.

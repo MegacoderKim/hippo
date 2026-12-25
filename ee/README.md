@@ -6,4 +6,4 @@ Everything in `ee/` is proprietary commercial software governed by [`ee/LICENSE`
 
 - `ee/hippo-desktop` — Native desktop management UI & Picture-in-Picture live computer-use guest viewer
 - `ee/hippo-registry` — Team OCI golden VM snapshot sync & shared vault integrations
-- `ee/hippo-control-plane` — Enterprise MDM policy profiles (Jamf/Kandji/Intune), SAML/OIDC SSO, and SIEM/SOC2 audit log exporters
+- `ee/hippo-control-plane` — Enterprise MDM policy profiles, SAML/OIDC SSO, and SIEM/SOC2 audit log exporters

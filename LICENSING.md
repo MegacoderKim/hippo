@@ -7,7 +7,7 @@ Hippo is developed under an **Open-Core** licensing model designed to keep the s
 All source code, crates, documentation, and configuration outside of the `ee/` directory are licensed under the **[Apache License, Version 2.0](./LICENSE)**:
 
 - `crates/hippo-core` — Declarative `Hippofile.toml` specification and policy validator
-- `crates/hippo-vmm-sys` — Audited OS hypervisor & APFS Copy-on-Write FFI boundary
+- `crates/hippo-vmm-sys` — Audited OS hypervisor & Copy-on-Write FFI boundary
 - `crates/hippo-vmm` — Cross-platform `VmBackend` trait and VM admission scheduler
 - `crates/hippo-snap` — Copy-on-Write workspace branching and filesystem diff engine
 - `crates/hippo-proxy` — Local domain egress filter and host-side secret placeholder broker
@@ -22,5 +22,5 @@ Choosing `Apache-2.0` ensures security teams and individual developers can inspe
 All source code, binaries, and assets inside the [`ee/`](./ee/) directory are proprietary and governed by [`ee/LICENSE`](./ee/LICENSE). Commercial modules include:
 
 - **Hippo Pro Desktop UI:** Native Picture-in-Picture live computer-use viewer, menubar workspace manager, and persistent multi-branch RAM snapshot manager.
-- **Hippo Team:** Private OCI golden-snapshot registry synchronization and shared team vault connectors (1Password, HashiCorp Vault, AWS SSO).
-- **Hippo Enterprise Control Plane:** MDM configuration enforcement (Jamf, Kandji, Intune), centralized organization egress policy distribution, SAML/OIDC SSO, and immutable SIEM/SOC2 audit log streaming.
+- **Hippo Team:** Private OCI golden-snapshot registry synchronization and shared team vault / cloud SSO connectors.
+- **Hippo Enterprise Control Plane:** Enterprise MDM configuration enforcement, centralized organization egress policy distribution, SAML/OIDC SSO, and immutable SIEM/SOC2 audit log streaming.

@@ -81,7 +81,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum McpCommands {
-    /// Start the live JSON-RPC 2.0 MCP server over stdio for Claude Code, Codex, Cursor, or Antigravity
+    /// Start the live JSON-RPC 2.0 MCP server over stdio for MCP-compatible AI agents
     Serve {
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
@@ -131,7 +131,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             );
             println!("Native CoW FS    : {}", caps.native_cow_fs);
-            println!("macOS Guest Cap  : 2 concurrent (Apple Virtualization.framework SLA)");
+            println!(
+                "macOS Guest Cap  : 2 concurrent (Virtualization.framework host kernel limit)"
+            );
             println!("Linux Micro-VMs  : Unlimited parallel branches (libkrun / KVM)");
         }
         Commands::Validate { path } => {

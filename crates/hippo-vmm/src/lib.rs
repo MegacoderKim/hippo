@@ -1,4 +1,4 @@
-use hippo_core::{GuestOs, HippoError, Hippofile, APPLE_MAX_CONCURRENT_MACOS_GUESTS};
+use hippo_core::{GuestOs, HippoError, Hippofile, MAX_CONCURRENT_MACOS_GUESTS};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +31,7 @@ pub trait VmBackend {
     fn stop(&mut self, vm_id: &str) -> Result<(), HippoError>;
 }
 
-/// Host admission & lifecycle scheduler enforcing Apple's 2-VM macOS guest SLA limit
+/// Host admission & lifecycle scheduler enforcing the 2-VM macOS guest host kernel limit
 /// while permitting unlimited Linux micro-VM branches.
 #[derive(Default)]
 pub struct LocalScheduler {
@@ -56,11 +56,11 @@ impl LocalScheduler {
 
     fn check_admission(&self, guest_os: GuestOs, requested: usize) -> Result<(), HippoError> {
         if guest_os == GuestOs::Macos
-            && self.active_macos_guests() + requested > APPLE_MAX_CONCURRENT_MACOS_GUESTS
+            && self.active_macos_guests() + requested > MAX_CONCURRENT_MACOS_GUESTS
         {
             return Err(HippoError::PlatformLimit(format!(
-                "Apple Virtualization.framework SLA permits at most {} concurrent macOS guest VMs (active: {}, requested: {}). Use Linux micro-VMs (libkrun) for N-way parallel agent branching.",
-                APPLE_MAX_CONCURRENT_MACOS_GUESTS,
+                "Virtualization.framework host kernel limit permits at most {} concurrent macOS guest VMs (active: {}, requested: {}). Use Linux micro-VMs (libkrun) for N-way parallel agent branching.",
+                MAX_CONCURRENT_MACOS_GUESTS,
                 self.active_macos_guests(),
                 requested
             )));
@@ -159,13 +159,13 @@ mod tests {
     }
 
     #[test]
-    fn enforces_apple_two_macos_guest_limit_but_allows_many_linux_branches() {
+    fn enforces_two_macos_guest_limit_but_allows_many_linux_branches() {
         let mut sched = LocalScheduler::new();
         let m1 = sched
-            .boot(sample_spec(GuestOs::Macos, VmmEngine::AppleVz))
+            .boot(sample_spec(GuestOs::Macos, VmmEngine::MacosVz))
             .unwrap();
         let _m2 = sched
-            .boot(sample_spec(GuestOs::Macos, VmmEngine::AppleVz))
+            .boot(sample_spec(GuestOs::Macos, VmmEngine::MacosVz))
             .unwrap();
         assert!(sched.fork_checkpoint(&m1.id, 1).is_err());
 

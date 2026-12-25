@@ -11,16 +11,16 @@ cd /path/to/your/project
 hippo init
 ```
 
-Hippo inspects your repository markers (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, or `*.xcodeproj`) and generates a `Hippofile.toml` that allowlists **only** the package registries your stack uses, plus zero-trust secret placeholders:
+Hippo inspects your repository markers (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, or native macOS workspace files) and generates a `Hippofile.toml` that allowlists **only** the package registries your stack uses, plus zero-trust secret placeholders:
 
 ```bash
 hippo validate Hippofile.toml
 ```
 
 ```text
-VALID: 'your-project' (Linux via Libkrun, 4 vCPUs, 4096 MiB RAM, 2 zero-trust secrets, 8 allowlisted domains)
-  guest-env: ANTHROPIC_API_KEY=hippo_placeholder_anthropic_key_0001 (real secret isolated on host)
-  guest-env: GITHUB_TOKEN=hippo_placeholder_github_pat_0001 (real secret isolated on host)
+VALID: 'your-project' (Linux via Libkrun, 4 vCPUs, 4096 MiB RAM, 2 zero-trust secrets, 6 allowlisted domains)
+  guest-env: AI_API_KEY=hippo_placeholder_ai_api_key_0001 (real secret isolated on host)
+  guest-env: GIT_TOKEN=hippo_placeholder_git_token_0001 (real secret isolated on host)
 ```
 
 ---
@@ -80,6 +80,6 @@ hippo discard refactor-3
 
 ---
 
-## 4. Connect Your Coding Agent via MCP
+## 4. Connect Your Agent Orchestrator via MCP
 
-Register `hippo mcp serve` in Claude Code, Cursor, Codex, or Antigravity—see [MCP Server & Coding Agents](../guides/mcp-integration.md) for full configuration snippets.
+Register `hippo mcp serve` in any Model Context Protocol client—see [MCP Server & Coding Agents](../guides/mcp-integration.md) for configuration snippets.

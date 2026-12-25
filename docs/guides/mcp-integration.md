@@ -4,9 +4,9 @@ Hippo includes a built-in **Model Context Protocol (MCP)** server (`hippo mcp se
 
 ## Client Configuration
 
-=== "Claude Code / Antigravity / Cursor"
+=== "Standard MCP Client (`mcp_config.json`)"
 
-    Add `hippo` to your MCP server configuration (`mcp_config.json` or `.cursor/mcp.json`):
+    Add `hippo` to any MCP-compatible CLI agent or IDE assistant configuration:
 
     ```json
     {
@@ -19,7 +19,7 @@ Hippo includes a built-in **Model Context Protocol (MCP)** server (`hippo mcp se
     }
     ```
 
-=== "Custom `Hippofile.toml` Path"
+=== "Explicit `Hippofile.toml` Path"
 
     ```json
     {
@@ -47,7 +47,7 @@ Inspect the exact live JSON schemas anytime with `hippo mcp tools`:
 
 | Tool Name | Required Arguments | Description |
 | :--- | :--- | :--- |
-| `hippo_vm_boot` | *(none)* | Validates `Hippofile.toml`, enforces Apple's 2-VM macOS guest SLA limit, allocates a `virtio-vsock` CID, and returns safe guest placeholder env vars. |
+| `hippo_vm_boot` | *(none)* | Validates `Hippofile.toml`, enforces the 2-VM macOS guest host kernel limit, allocates a `virtio-vsock` CID, and returns safe guest placeholder env vars. |
 | `hippo_vm_fork` | `prefix` (`branches` optional, `1..=32`) | Forks 1 or N parallel Copy-on-Write workspace branches in `.hippo-state/worktrees/` and records baseline file hashes. |
 | `hippo_vm_branches` | *(none)* | Lists all active CoW branches, whether native kernel CoW was used, and pending file change counts. |
 | `hippo_vm_diff` | `branch_name` | Computes deterministic `Added`, `Modified`, and `Deleted` file diffs between the branch and the host workspace. |

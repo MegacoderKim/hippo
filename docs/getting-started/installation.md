@@ -6,7 +6,7 @@ Hippo runs natively across **macOS** (primary beachhead), **Linux**, and **Windo
 
 | Host OS | Hypervisor Backend | Copy-on-Write Driver | Parallel Linux Sandboxes | macOS Guests |
 | :--- | :--- | :--- | :--- | :--- |
-| **macOS 14+ (Apple Silicon)** | `libkrun` (`Hypervisor.framework`) + Apple `Virtualization.framework` | APFS `clonefile(2)` | Unlimited | Up to **2 concurrent** (Apple SLA) |
+| **macOS 14+ (ARM64)** | `libkrun` (`Hypervisor.framework`) + `Virtualization.framework` | APFS `clonefile(2)` | Unlimited | Up to **2 concurrent** (host kernel limit) |
 | **Linux (x86_64 / ARM64)** | `/dev/kvm` (`libkrun` / `rust-vmm`) | `FICLONE` `ioctl` (Btrfs / XFS / bcachefs) | Unlimited | N/A |
 | **Windows 11 (x86_64 / ARM64)** | `WHPX` / `HCS` (`OpenVMM` roadmap) | User-space copy fallback (ReFS planned) | Roadmap (Phase 3) | N/A |
 
@@ -28,15 +28,15 @@ Confirm `hippo` is on your `PATH` and inspect your host capabilities:
 hippo doctor
 ```
 
-Expected output on Apple Silicon:
+Expected output on macOS ARM64:
 
 ```text
 Hippo Runtime v0.1.0
 Architecture     : macos-aarch64
-Host VMM Backend : macOS Apple Silicon (Hypervisor.framework / libkrun + Virtualization.framework)
+Host VMM Backend : macOS ARM64 (Hypervisor.framework / libkrun + Virtualization.framework)
 Hardware Virt    : AVAILABLE
 Native CoW FS    : APFS clonefile(2)
-macOS Guest Cap  : 2 concurrent (Apple Virtualization.framework SLA)
+macOS Guest Cap  : 2 concurrent (Virtualization.framework host kernel limit)
 Linux Micro-VMs  : Unlimited parallel branches (libkrun / KVM)
 ```
 
@@ -44,9 +44,9 @@ Linux Micro-VMs  : Unlimited parallel branches (libkrun / KVM)
 
 ## Option 2: Prebuilt Release Archives
 
-Every tagged GitHub Release (`v*.*.*`) publishes precompiled binaries and `SHA256SUMS.txt` on the [GitHub Releases page](https://github.com/MegacoderKim/hippo/releases):
+Every tagged release (`v*.*.*`) publishes precompiled binaries and `SHA256SUMS.txt` on the [Releases page](https://github.com/MegacoderKim/hippo/releases):
 
-- `hippo-<version>-aarch64-apple-darwin.tar.gz` (macOS Apple Silicon)
+- `hippo-<version>-aarch64-apple-darwin.tar.gz` (macOS ARM64)
 - `hippo-<version>-x86_64-unknown-linux-gnu.tar.gz` (Linux x86_64)
 - `hippo-<version>-x86_64-pc-windows-msvc.zip` (Windows x86_64)
 

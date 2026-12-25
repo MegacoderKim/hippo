@@ -248,17 +248,17 @@ mod tests {
             mode = "cow"
             [network]
             default_policy = "deny"
-            allow_domains = ["api.anthropic.com", "github.com"]
+            allow_domains = ["api.ai-provider.example", "git.provider.example"]
             [[secrets]]
-            env_var = "ANTHROPIC_API_KEY"
-            placeholder = "hippo_placeholder_ant_123"
-            inject_host = "api.anthropic.com"
+            env_var = "AI_API_KEY"
+            placeholder = "hippo_placeholder_ai_123"
+            inject_host = "api.ai-provider.example"
             header_name = "x-api-key"
-            keychain_service = "hippo.ant"
+            keychain_service = "hippo.ai"
         "#;
         let spec = Hippofile::parse(raw).unwrap();
         let mut vault = HashMap::new();
-        vault.insert("hippo.ant".into(), "sk-ant-REAL-HOST-SECRET".into());
+        vault.insert("hippo.ai".into(), "sk-live-REAL-HOST-SECRET".into());
         ZeroTrustBroker::new(spec, vault)
     }
 
@@ -274,21 +274,21 @@ mod tests {
         );
 
         assert_eq!(
-            broker.evaluate_egress("vm-1", "github.com", "hippo_placeholder_ant_123"),
+            broker.evaluate_egress("vm-1", "git.provider.example", "hippo_placeholder_ai_123"),
             EgressDecision::BlockedSecretExfiltrationAttempt {
-                host: "github.com".into(),
-                env_var: "ANTHROPIC_API_KEY".into(),
+                host: "git.provider.example".into(),
+                env_var: "AI_API_KEY".into(),
             }
         );
 
         assert_eq!(
             broker.evaluate_egress(
                 "vm-1",
-                "api.anthropic.com:443",
-                "x-api-key: hippo_placeholder_ant_123"
+                "api.ai-provider.example:443",
+                "x-api-key: hippo_placeholder_ai_123"
             ),
             EgressDecision::Allowed {
-                injected_header: Some(("x-api-key".into(), "sk-ant-REAL-HOST-SECRET".into())),
+                injected_header: Some(("x-api-key".into(), "sk-live-REAL-HOST-SECRET".into())),
             }
         );
         assert_eq!(broker.audit_events().len(), 3);
@@ -297,11 +297,11 @@ mod tests {
     #[test]
     fn rewrites_http_headers_without_exposing_placeholder_upstream() {
         let mut broker = test_broker();
-        let guest_req = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: hippo_placeholder_ant_123";
+        let guest_req = "POST /v1/chat HTTP/1.1\r\nHost: api.ai-provider.example\r\nx-api-key: hippo_placeholder_ai_123";
         let rewritten = broker
-            .rewrite_http_headers("vm-1", "api.anthropic.com", guest_req)
+            .rewrite_http_headers("vm-1", "api.ai-provider.example", guest_req)
             .unwrap();
-        assert!(rewritten.contains("x-api-key: sk-ant-REAL-HOST-SECRET"));
-        assert!(!rewritten.contains("hippo_placeholder_ant_123"));
+        assert!(rewritten.contains("x-api-key: sk-live-REAL-HOST-SECRET"));
+        assert!(!rewritten.contains("hippo_placeholder_ai_123"));
     }
 }

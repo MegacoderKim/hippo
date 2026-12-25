@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use thiserror::Error;
 
-/// Apple's macOS SLA & Virtualization.framework hard limit on concurrent macOS guests per physical host.
-pub const APPLE_MAX_CONCURRENT_MACOS_GUESTS: usize = 2;
+/// Virtualization.framework hard kernel limit on concurrent macOS guests per physical host.
+pub const MAX_CONCURRENT_MACOS_GUESTS: usize = 2;
 
 #[derive(Debug, Error)]
 pub enum HippoError {
@@ -35,7 +35,8 @@ pub enum GuestOs {
 #[serde(rename_all = "kebab-case")]
 pub enum VmmEngine {
     Libkrun,
-    AppleVz,
+    #[serde(rename = "macos-vz", alias = "apple-vz")]
+    MacosVz,
     Kvm,
     Whpx,
 }
@@ -138,16 +139,10 @@ impl Hippofile {
             sanitized.trim_matches('-').to_string()
         };
 
-        let mut domains: BTreeSet<String> = [
-            "api.anthropic.com",
-            "api.openai.com",
-            "generativelanguage.googleapis.com",
-            "api.github.com",
-            "github.com",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
+        let mut domains: BTreeSet<String> = ["api.ai-provider.example", "git.provider.example"]
+            .into_iter()
+            .map(String::from)
+            .collect();
 
         if dir.join("Cargo.toml").exists() {
             domains.insert("crates.io".into());
@@ -168,7 +163,7 @@ impl Hippofile {
 
         let needs_macos_guest = has_xcode_project(dir);
         let (guest_os, engine, memory_mib) = if needs_macos_guest {
-            (GuestOs::Macos, VmmEngine::AppleVz, 8192)
+            (GuestOs::Macos, VmmEngine::MacosVz, 8192)
         } else if cfg!(target_os = "linux") {
             (GuestOs::Linux, VmmEngine::Kvm, 4096)
         } else if cfg!(target_os = "windows") {
@@ -194,20 +189,20 @@ impl Hippofile {
             },
             secrets: vec![
                 SecretRule {
-                    env_var: "ANTHROPIC_API_KEY".into(),
-                    placeholder: "hippo_placeholder_anthropic_key_0001".into(),
-                    inject_host: "api.anthropic.com".into(),
+                    env_var: "AI_API_KEY".into(),
+                    placeholder: "hippo_placeholder_ai_api_key_0001".into(),
+                    inject_host: "api.ai-provider.example".into(),
                     header_name: "x-api-key".into(),
                     header_prefix: None,
-                    keychain_service: "hippo.anthropic.api_key".into(),
+                    keychain_service: "hippo.ai.api_key".into(),
                 },
                 SecretRule {
-                    env_var: "GITHUB_TOKEN".into(),
-                    placeholder: "hippo_placeholder_github_pat_0001".into(),
-                    inject_host: "api.github.com".into(),
+                    env_var: "GIT_TOKEN".into(),
+                    placeholder: "hippo_placeholder_git_token_0001".into(),
+                    inject_host: "git.provider.example".into(),
                     header_name: "Authorization".into(),
                     header_prefix: Some("Bearer ".into()),
-                    keychain_service: "hippo.github.pat".into(),
+                    keychain_service: "hippo.git.token".into(),
                 },
             ],
         }
@@ -232,7 +227,7 @@ impl Hippofile {
         }
         if self.guest_os == GuestOs::Macos && self.engine == VmmEngine::Libkrun {
             return Err(HippoError::Validation(
-                "macOS guests require engine = 'apple-vz' (libkrun boots Linux micro-VMs)".into(),
+                "macOS guests require engine = 'macos-vz' (libkrun boots Linux micro-VMs)".into(),
             ));
         }
         for s in &self.secrets {
@@ -292,11 +287,11 @@ mod tests {
             mode = "cow"
             [network]
             default_policy = "deny"
-            allow_domains = ["api.anthropic.com"]
+            allow_domains = ["api.ai-provider.example"]
             [[secrets]]
-            env_var = "ANTHROPIC_API_KEY"
+            env_var = "AI_API_KEY"
             placeholder = "hippo_placeholder_test"
-            inject_host = "api.anthropic.com"
+            inject_host = "api.ai-provider.example"
             header_name = "x-api-key"
             keychain_service = "hippo.test"
         "#;
