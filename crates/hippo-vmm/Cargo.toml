@@ -9,6 +9,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-hippo-core = { path = "../hippo-core" }
-hippo-vmm-sys = { path = "../hippo-vmm-sys" }
+hippo-core = { version = "0.1.0", path = "../hippo-core" }
+hippo-vmm-sys = { version = "0.1.0", path = "../hippo-vmm-sys" }
 serde.workspace = true

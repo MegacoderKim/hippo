@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-hippo-vmm-sys = { path = "../hippo-vmm-sys" }
+hippo-vmm-sys = { version = "0.1.0", path = "../hippo-vmm-sys" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
