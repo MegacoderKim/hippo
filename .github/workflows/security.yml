@@ -22,6 +22,3 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
-          arguments: advisories bans licenses sources
