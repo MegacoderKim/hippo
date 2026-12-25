@@ -1,3 +1,5 @@
+pub mod gateway;
+
 use hippo_core::{EgressDefault, Hippofile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -26,14 +28,22 @@ pub struct AuditEvent {
     pub reason: String,
 }
 
-/// Loads real secrets strictly on the host side (macOS Keychain via `/usr/bin/security`
-/// or `HIPPO_HOST_SECRET_<ENV_VAR>` host environment variables for Linux/CI).
+/// Loads real secrets strictly on the host side in priority order:
+/// 1. `HIPPO_HOST_SECRET_<ENV_VAR>` host environment override
+/// 2. `<ENV_VAR>` present on the host (captured before scrubbing sandboxed child environments)
+/// 3. macOS Keychain via `/usr/bin/security find-generic-password -s <keychain_service> -w`
 pub fn load_host_vault(spec: &Hippofile) -> HashMap<String, String> {
     let mut vault = HashMap::new();
     for rule in &spec.secrets {
         let env_override_key = format!("HIPPO_HOST_SECRET_{}", rule.env_var);
         if let Ok(val) = std::env::var(&env_override_key) {
-            if !val.trim().is_empty() {
+            if !val.trim().is_empty() && !val.starts_with("hippo_placeholder_") {
+                vault.insert(rule.keychain_service.clone(), val);
+                continue;
+            }
+        }
+        if let Ok(val) = std::env::var(&rule.env_var) {
+            if !val.trim().is_empty() && !val.starts_with("hippo_placeholder_") {
                 vault.insert(rule.keychain_service.clone(), val);
                 continue;
             }
@@ -46,6 +56,31 @@ pub fn load_host_vault(spec: &Hippofile) -> HashMap<String, String> {
         }
     }
     vault
+}
+
+/// Stores or updates a secret inside the host macOS login Keychain under `service`.
+#[cfg(target_os = "macos")]
+pub fn store_macos_keychain_secret(service: &str, secret: &str) -> std::io::Result<()> {
+    let user = std::env::var("USER").unwrap_or_else(|_| "hippo".to_string());
+    let status = Command::new("/usr/bin/security")
+        .args([
+            "add-generic-password",
+            "-a",
+            &user,
+            "-s",
+            service,
+            "-w",
+            secret,
+            "-U",
+        ])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "macOS security add-generic-password returned non-zero status",
+        ))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -91,6 +126,14 @@ impl ZeroTrustBroker {
     pub fn from_system_vault(spec: Hippofile) -> Self {
         let vault = load_host_vault(&spec);
         Self::new(spec, vault)
+    }
+
+    pub fn has_secret_for(&self, env_var: &str) -> bool {
+        self.spec
+            .secrets
+            .iter()
+            .find(|s| s.env_var == env_var)
+            .is_some_and(|rule| self.host_vault.contains_key(&rule.keychain_service))
     }
 
     /// Environment variables safe to pass into the guest VM (dummy placeholders only).

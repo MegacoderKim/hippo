@@ -1,0 +1,587 @@
+use hippo_core::{Hippofile, SecretRule};
+use hippo_proxy::gateway::{GatewayConfig, RunningGateway};
+use hippo_proxy::ZeroTrustBroker;
+use hippo_snap::BranchStore;
+use hippo_vmm::sandbox::{run_in_sandbox, SandboxExecConfig};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::path::{Component, Path, PathBuf};
+
+pub struct AgentRunOptions {
+    pub workspace: PathBuf,
+    pub hippofile: PathBuf,
+    pub branch_name: String,
+    pub prompt: String,
+    pub model: String,
+    pub api_host: String,
+    pub api_path: String,
+    pub key_env: String,
+    pub keychain_service: String,
+    pub max_steps: usize,
+    /// Used strictly by local unit tests to hit a loopback mock chat-completions server.
+    pub loopback_test_authority: Option<String>,
+}
+
+pub struct AgentRunSummary {
+    pub branch_name: String,
+    pub final_answer: String,
+    pub steps_taken: usize,
+    pub proxy_requests: usize,
+}
+
+/// Ensures `spec` allowlists `api_host` and defines a zero-trust placeholder rule for `key_env`
+/// so users can run `hippo agent` against OpenRouter (`openrouter.ai`) out of the box even before
+/// hand-editing `Hippofile.toml`.
+pub fn ensure_provider_policy(
+    mut spec: Hippofile,
+    api_host: &str,
+    key_env: &str,
+    keychain_service: &str,
+) -> Hippofile {
+    let host_only = api_host.split(':').next().unwrap_or(api_host);
+    if !spec
+        .network
+        .allow_domains
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(host_only))
+    {
+        spec.network.allow_domains.push(host_only.to_string());
+    }
+    if !spec
+        .secrets
+        .iter()
+        .any(|s| s.env_var == key_env && s.inject_host.eq_ignore_ascii_case(host_only))
+    {
+        spec.secrets.push(SecretRule {
+            env_var: key_env.to_string(),
+            placeholder: format!("hippo_placeholder_{}_0001", key_env.to_ascii_lowercase()),
+            inject_host: host_only.to_string(),
+            header_name: "Authorization".to_string(),
+            header_prefix: Some("Bearer ".to_string()),
+            keychain_service: keychain_service.to_string(),
+        });
+    }
+    spec
+}
+
+pub fn run_coding_agent(
+    opts: &AgentRunOptions,
+) -> Result<AgentRunSummary, Box<dyn std::error::Error>> {
+    let base_spec = if opts.hippofile.exists() {
+        Hippofile::from_file(&opts.hippofile)?
+    } else {
+        Hippofile::synthesize_for_project(&opts.workspace)
+    };
+    let spec = ensure_provider_policy(
+        base_spec,
+        &opts.api_host,
+        &opts.key_env,
+        &opts.keychain_service,
+    );
+
+    let broker = ZeroTrustBroker::from_system_vault(spec.clone());
+    if !broker.has_secret_for(&opts.key_env) {
+        return Err(format!(
+            "No host secret found for '{}'.\n\
+             Store it safely in your macOS Keychain (never enters guest RAM):\n\
+               hippo secret set {}\n\
+             Or pass it on the host command line for a one-off run:\n\
+               {}=<your-key> hippo agent \"{}\"",
+            opts.key_env, opts.keychain_service, opts.key_env, opts.prompt
+        )
+        .into());
+    }
+
+    let placeholder = broker
+        .guest_safe_env()
+        .into_iter()
+        .find(|(k, _)| k == &opts.key_env)
+        .map(|(_, v)| v)
+        .ok_or("missing placeholder rule")?;
+    let guest_env = broker.guest_safe_env();
+
+    let store = BranchStore::new(&opts.workspace)?;
+    let branch = match store.load_branch(&opts.branch_name) {
+        Ok(existing) => existing,
+        Err(_) => store.create_branch(&opts.branch_name)?,
+    };
+
+    let state_dir = fs::canonicalize(&opts.workspace)?.join(".hippo-state");
+    let audit_path = state_dir.join("audit.jsonl");
+    let runtime_dir = state_dir.join("sandbox-runtime").join(&branch.branch_name);
+
+    let mut gateway = RunningGateway::start(
+        broker,
+        GatewayConfig {
+            vm_id: format!("agent-{}", branch.branch_name),
+            audit_jsonl_path: Some(audit_path),
+            allow_loopback_http_upstream: opts.loopback_test_authority.is_some(),
+        },
+    )?;
+
+    println!(
+        "[hippo] Branch '{}' ready at {} (native CoW: {})",
+        branch.branch_name,
+        branch.branch_path.display(),
+        branch.used_native_cow
+    );
+    println!(
+        "[hippo] Zero-Trust Proxy listening on {} -> https://{} (sandbox uses placeholder '{}')",
+        gateway.base_url(),
+        opts.api_host,
+        placeholder
+    );
+
+    let sandbox_cfg = SandboxExecConfig {
+        branch_dir: branch.branch_path.clone(),
+        runtime_dir,
+        proxy_port: gateway.listen_addr().port(),
+        guest_env,
+    };
+
+    let tools = agent_tool_definitions();
+    let mut messages = vec![
+        json!({
+            "role": "system",
+            "content": "You are an autonomous coding & systems agent executing inside an isolated Hippo Copy-on-Write sandbox branch. \
+                        Host files outside your workspace and direct internet access are blocked by the OS kernel. \
+                        Use the provided tools (list_files, read_file, write_file, run_sandboxed_command) to inspect, build, edit, and verify your work cleanly, then give a concise summary."
+        }),
+        json!({
+            "role": "user",
+            "content": opts.prompt
+        }),
+    ];
+
+    let mut final_answer = String::new();
+    let mut steps_taken = 0;
+
+    for step in 1..=opts.max_steps {
+        steps_taken = step;
+        let payload = json!({
+            "model": opts.model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto"
+        });
+
+        let gateway_route = if let Some(ref loop_auth) = opts.loopback_test_authority {
+            format!("/http/{loop_auth}{}", opts.api_path)
+        } else {
+            format!("/https/{}{}", opts.api_host, opts.api_path)
+        };
+
+        let resp_json = post_json_via_gateway(
+            gateway.listen_addr(),
+            &gateway_route,
+            &placeholder,
+            &payload,
+        )?;
+
+        if let Some(err_obj) = resp_json.get("error") {
+            return Err(format!("Upstream model API error: {err_obj}").into());
+        }
+
+        let msg = resp_json
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .cloned()
+            .ok_or_else(|| format!("Unexpected chat-completions response: {resp_json}"))?;
+
+        messages.push(msg.clone());
+
+        let tool_calls = msg
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        if tool_calls.is_empty() {
+            final_answer = msg
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            break;
+        }
+
+        for tc in tool_calls {
+            let call_id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("call_0")
+                .to_string();
+            let fn_name = tc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let raw_args = tc
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+
+            println!("[hippo][step {step}] tool call -> {fn_name}({raw_args})");
+            let tool_output = execute_sandboxed_tool(fn_name, &parsed_args, &sandbox_cfg);
+
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": tool_output
+            }));
+        }
+    }
+
+    let proxy_requests = gateway.snapshot_audit_events().len();
+    gateway.stop();
+
+    Ok(AgentRunSummary {
+        branch_name: branch.branch_name,
+        final_answer,
+        steps_taken,
+        proxy_requests,
+    })
+}
+
+fn execute_sandboxed_tool(name: &str, args: &Value, cfg: &SandboxExecConfig) -> String {
+    match name {
+        "list_files" => {
+            let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            match resolve_confined_path(&cfg.branch_dir, rel) {
+                Ok(dir) => match fs::read_dir(&dir) {
+                    Ok(entries) => {
+                        let mut names: Vec<String> = entries
+                            .flatten()
+                            .filter_map(|e| {
+                                let n = e.file_name().to_string_lossy().to_string();
+                                if n == ".git" || n == "target" || n == ".hippo-state" {
+                                    return None;
+                                }
+                                let suffix = if e.path().is_dir() { "/" } else { "" };
+                                Some(format!("{n}{suffix}"))
+                            })
+                            .collect();
+                        names.sort();
+                        names.join("\n")
+                    }
+                    Err(e) => format!("error reading directory: {e}"),
+                },
+                Err(e) => e,
+            }
+        }
+        "read_file" => {
+            let Some(rel) = args.get("path").and_then(Value::as_str) else {
+                return "missing 'path'".into();
+            };
+            match resolve_confined_path(&cfg.branch_dir, rel) {
+                Ok(p) => fs::read_to_string(&p)
+                    .map(|s| truncate_str(&s, 12_000))
+                    .unwrap_or_else(|e| format!("error reading file: {e}")),
+                Err(e) => e,
+            }
+        }
+        "write_file" => {
+            let Some(rel) = args.get("path").and_then(Value::as_str) else {
+                return "missing 'path'".into();
+            };
+            let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+            match resolve_confined_path(&cfg.branch_dir, rel) {
+                Ok(p) => {
+                    if let Some(parent) = p.parent() {
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            return format!("error creating parent dir: {e}");
+                        }
+                    }
+                    match fs::write(&p, content) {
+                        Ok(()) => format!("wrote {} bytes to {rel}", content.len()),
+                        Err(e) => format!("error writing file: {e}"),
+                    }
+                }
+                Err(e) => e,
+            }
+        }
+        "run_sandboxed_command" => {
+            let Some(cmd_line) = args.get("command").and_then(Value::as_str) else {
+                return "missing 'command'".into();
+            };
+            let (prog, prog_args) = if cfg!(target_os = "windows") {
+                ("cmd.exe", vec!["/C".to_string(), cmd_line.to_string()])
+            } else {
+                ("/bin/sh", vec!["-c".to_string(), cmd_line.to_string()])
+            };
+            match run_in_sandbox(cfg, prog, &prog_args) {
+                Ok(res) => serde_json::json!({
+                    "exit_code": res.exit_code,
+                    "kernel_enforced": res.kernel_enforced,
+                    "stdout": truncate_str(&res.stdout, 8_000),
+                    "stderr": truncate_str(&res.stderr, 8_000),
+                })
+                .to_string(),
+                Err(e) => format!("sandbox execution error: {e}"),
+            }
+        }
+        other => format!("unknown tool '{other}'"),
+    }
+}
+
+fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err("absolute paths are not allowed; use relative workspace paths".into());
+    }
+    let mut clean = root.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if part == ".git" || part == ".hippo-state" {
+                    return Err("access to .git and .hippo-state is restricted".into());
+                }
+                clean.push(part);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("path traversal ('..') outside CoW branch is denied".into());
+            }
+        }
+    }
+    Ok(clean)
+}
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...\n[truncated]", &s[..end])
+}
+
+fn post_json_via_gateway(
+    gateway_addr: std::net::SocketAddr,
+    gateway_route: &str,
+    placeholder_token: &str,
+    payload: &Value,
+) -> io::Result<Value> {
+    let body = serde_json::to_vec(payload).map_err(io::Error::other)?;
+    let mut stream = TcpStream::connect(gateway_addr)?;
+    write!(
+        stream,
+        "POST {gateway_route} HTTP/1.1\r\nHost: {gateway_addr}\r\nAuthorization: Bearer {placeholder_token}\r\nHTTP-Referer: https://megacoderkim.github.io/hippo/\r\nX-Title: Hippo Sandbox Runtime\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let body_offset = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|p| p + 2))
+        .unwrap_or(0);
+    let json_slice = &raw[body_offset..];
+    serde_json::from_slice(json_slice).map_err(|e| {
+        io::Error::other(format!(
+            "invalid JSON from gateway ({}): {}",
+            e,
+            String::from_utf8_lossy(&raw)
+        ))
+    })
+}
+
+fn agent_tool_definitions() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List files and directories inside the isolated Copy-on-Write workspace branch.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative directory path (default '.')" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a text file inside the isolated Copy-on-Write workspace branch.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create or overwrite a file inside the isolated Copy-on-Write workspace branch (host workspace stays untouched until hippo apply).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_sandboxed_command",
+                "description": "Execute a shell command inside the OS-sandboxed Copy-on-Write branch (direct internet & host credential reads are blocked).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" }
+                    },
+                    "required": ["command"]
+                }
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn end_to_end_agent_loop_calls_tools_in_cow_sandbox_via_zero_trust_gateway() {
+        let tmp = std::env::temp_dir().join(format!("hippo-agent-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("README.txt"), "hello host\n").unwrap();
+
+        // Mock OpenRouter server handling 2 turns:
+        // Turn 1 -> calls write_file("created_by_agent.txt", "sandboxed!\n")
+        // Turn 2 -> returns final assistant message after verifying real secret was injected
+        let mock_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_srv.local_addr().unwrap();
+        let srv_thread = thread::spawn(move || {
+            for turn in 0..2 {
+                let (mut sock, _) = mock_srv.accept().unwrap();
+                let mut reader = BufReader::new(&sock);
+                let mut content_len = 0usize;
+                let mut saw_real_secret = false;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("authorization:")
+                        && line.contains("Bearer sk-or-REAL-KEY-777")
+                    {
+                        saw_real_secret = true;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut req_body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut req_body).unwrap();
+                }
+                assert!(
+                    saw_real_secret,
+                    "hippo-proxy must inject real OpenRouter key"
+                );
+
+                let reply = if turn == 0 {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": "{\"path\":\"created_by_agent.txt\",\"content\":\"sandboxed!\\n\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Created created_by_agent.txt inside the CoW sandbox."
+                            }
+                        }]
+                    })
+                };
+                let bytes = serde_json::to_vec(&reply).unwrap();
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                sock.write_all(hdr.as_bytes()).unwrap();
+                sock.write_all(&bytes).unwrap();
+            }
+        });
+
+        std::env::set_var("HIPPO_HOST_SECRET_TEST_OR_KEY", "sk-or-REAL-KEY-777");
+
+        let summary = run_coding_agent(&AgentRunOptions {
+            workspace: tmp.clone(),
+            hippofile: tmp.join("Hippofile.toml"),
+            branch_name: "e2e-branch".into(),
+            prompt: "Create created_by_agent.txt".into(),
+            model: "test/model".into(),
+            api_host: "127.0.0.1".into(),
+            api_path: "/api/v1/chat/completions".into(),
+            key_env: "TEST_OR_KEY".into(),
+            keychain_service: "hippo.test.or".into(),
+            max_steps: 4,
+            loopback_test_authority: Some(mock_addr.to_string()),
+        })
+        .unwrap();
+
+        srv_thread.join().unwrap();
+        assert_eq!(summary.steps_taken, 2);
+        assert_eq!(summary.proxy_requests, 2);
+        assert!(summary.final_answer.contains("created_by_agent.txt"));
+
+        // Host workspace MUST still be untouched until hippo apply!
+        assert!(!tmp.join("created_by_agent.txt").exists());
+        let store = BranchStore::new(&tmp).unwrap();
+        let diff = store.diff_branch("e2e-branch").unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].relative_path, "created_by_agent.txt");
+
+        // Applying merges it cleanly to host!
+        store.apply_branch("e2e-branch", false).unwrap();
+        assert_eq!(
+            fs::read_to_string(tmp.join("created_by_agent.txt")).unwrap(),
+            "sandboxed!\n"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

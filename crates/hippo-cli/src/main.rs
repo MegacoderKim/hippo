@@ -1,9 +1,15 @@
+mod agent;
+
+use agent::{ensure_provider_policy, run_coding_agent, AgentRunOptions};
 use clap::{Parser, Subcommand};
 use hippo_core::Hippofile;
 use hippo_mcp::McpServer;
+use hippo_proxy::gateway::{GatewayConfig, RunningGateway};
 use hippo_proxy::ZeroTrustBroker;
 use hippo_snap::BranchStore;
+use hippo_vmm::sandbox::{run_in_sandbox, SandboxExecConfig};
 use std::fs;
+use std::io::{self, BufRead};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -50,9 +56,8 @@ enum Commands {
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
     },
-    /// Show Git-style filesystem diff for a tracked CoW branch (or between two explicit paths)
+    /// Show Git-style filesystem diff for a tracked CoW branch
     Diff {
-        /// Tracked branch name in .hippo-state (or origin directory if --raw-branch is passed)
         branch: String,
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
@@ -72,10 +77,72 @@ enum Commands {
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
     },
+    /// Execute an arbitrary command inside an isolated Copy-on-Write branch & zero-trust network proxy
+    Run {
+        /// CoW branch name to create or reuse
+        #[arg(short, long, default_value = "sandbox-run")]
+        branch: String,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, default_value = "Hippofile.toml")]
+        hippofile: PathBuf,
+        /// Command and arguments to run inside the sandbox
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Run Hippo's built-in sandboxed coding agent through the Zero-Trust Proxy Gateway
+    Agent {
+        /// Coding or system task prompt for the sandboxed agent
+        prompt: String,
+        /// Model identifier on the OpenAI/OpenRouter-compatible provider
+        #[arg(short, long, default_value = "openrouter/auto")]
+        model: String,
+        /// CoW branch name to create or reuse
+        #[arg(short, long, default_value = "agent-task")]
+        branch: String,
+        /// Upstream HTTPS API hostname
+        #[arg(long, default_value = "openrouter.ai")]
+        api_host: String,
+        /// Upstream chat-completions path
+        #[arg(long, default_value = "/api/v1/chat/completions")]
+        api_path: String,
+        /// Host secret environment variable name (scrubbed to dummy placeholder inside sandbox)
+        #[arg(long, default_value = "OPENROUTER_API_KEY")]
+        key_env: String,
+        /// Host system keychain service name
+        #[arg(long, default_value = "hippo.openrouter.api_key")]
+        keychain_service: String,
+        /// Maximum agent tool-calling turns
+        #[arg(long, default_value_t = 8)]
+        max_steps: usize,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, default_value = "Hippofile.toml")]
+        hippofile: PathBuf,
+    },
+    /// Show the immutable outbound network & secret-injection audit log (.hippo-state/audit.jsonl)
+    Audit {
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Manage host system keychain secrets used by hippo-proxy (never exposed to guests)
+    Secret {
+        #[command(subcommand)]
+        action: SecretCommands,
+    },
     /// Model Context Protocol (MCP) server & tool schema commands
     Mcp {
         #[command(subcommand)]
         action: McpCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCommands {
+    /// Store a secret in the macOS login Keychain reading from stdin (avoids shell history leakage)
+    Set {
+        /// Keychain service identifier (e.g. 'hippo.openrouter.api_key')
+        service: String,
     },
 }
 
@@ -150,7 +217,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 spec.network.allow_domains.len()
             );
             for (env_k, placeholder) in broker.guest_safe_env() {
-                println!("  guest-env: {env_k}={placeholder} (real secret isolated on host)");
+                let loaded = if broker.has_secret_for(&env_k) {
+                    "host secret ready"
+                } else {
+                    "not yet in host vault"
+                };
+                println!("  guest-env: {env_k}={placeholder} ({loaded})");
             }
         }
         Commands::Fork {
@@ -218,6 +290,165 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let store = BranchStore::new(&workspace)?;
             store.discard_branch(&branch)?;
             println!("Discarded branch '{branch}'.");
+        }
+        Commands::Run {
+            branch,
+            workspace,
+            hippofile,
+            command,
+        } => {
+            let base_spec = if hippofile.exists() {
+                Hippofile::from_file(&hippofile)?
+            } else {
+                Hippofile::synthesize_for_project(&workspace)
+            };
+            let spec = ensure_provider_policy(
+                base_spec,
+                "openrouter.ai",
+                "OPENROUTER_API_KEY",
+                "hippo.openrouter.api_key",
+            );
+            let broker = ZeroTrustBroker::from_system_vault(spec);
+            let guest_env = broker.guest_safe_env();
+
+            let store = BranchStore::new(&workspace)?;
+            let wb = match store.load_branch(&branch) {
+                Ok(b) => b,
+                Err(_) => store.create_branch(&branch)?,
+            };
+
+            let state_dir = fs::canonicalize(&workspace)?.join(".hippo-state");
+            let mut gateway = RunningGateway::start(
+                broker,
+                GatewayConfig {
+                    vm_id: format!("run-{}", wb.branch_name),
+                    audit_jsonl_path: Some(state_dir.join("audit.jsonl")),
+                    allow_loopback_http_upstream: false,
+                },
+            )?;
+
+            let mut guest_env_with_urls = guest_env;
+            guest_env_with_urls.push((
+                "OPENROUTER_BASE_URL".into(),
+                gateway.https_gateway_url("openrouter.ai", "/api/v1"),
+            ));
+            guest_env_with_urls.push((
+                "OPENAI_BASE_URL".into(),
+                gateway.https_gateway_url("openrouter.ai", "/api/v1"),
+            ));
+
+            let cfg = SandboxExecConfig {
+                branch_dir: wb.branch_path.clone(),
+                runtime_dir: state_dir.join("sandbox-runtime").join(&wb.branch_name),
+                proxy_port: gateway.listen_addr().port(),
+                guest_env: guest_env_with_urls,
+            };
+
+            let res = run_in_sandbox(&cfg, &command[0], &command[1..])?;
+            print!("{}", res.stdout);
+            eprint!("{}", res.stderr);
+
+            let audit = gateway.snapshot_audit_events();
+            gateway.stop();
+
+            let changes = store.diff_branch(&wb.branch_name)?;
+            eprintln!(
+                "\n[hippo] Exit={} | KernelSandbox={} | Branch='{}' ({} file changes) | ProxyEvents={}",
+                res.exit_code,
+                res.kernel_enforced,
+                wb.branch_name,
+                changes.len(),
+                audit.len()
+            );
+            if res.exit_code != 0 {
+                std::process::exit(res.exit_code);
+            }
+        }
+        Commands::Agent {
+            prompt,
+            model,
+            branch,
+            api_host,
+            api_path,
+            key_env,
+            keychain_service,
+            max_steps,
+            workspace,
+            hippofile,
+        } => {
+            let summary = run_coding_agent(&AgentRunOptions {
+                workspace: workspace.clone(),
+                hippofile,
+                branch_name: branch.clone(),
+                prompt,
+                model,
+                api_host,
+                api_path,
+                key_env,
+                keychain_service,
+                max_steps,
+                loopback_test_authority: None,
+            })?;
+
+            println!("\n=== Agent Response ===\n{}", summary.final_answer);
+
+            let store = BranchStore::new(&workspace)?;
+            let changes = store.diff_branch(&summary.branch_name)?;
+            println!(
+                "\n=== CoW Branch '{}' Diff ({} files, {} proxy calls, {} steps) ===",
+                summary.branch_name,
+                changes.len(),
+                summary.proxy_requests,
+                summary.steps_taken
+            );
+            if changes.is_empty() {
+                println!("  (no workspace files modified)");
+            } else {
+                for c in changes {
+                    println!("  {:?}\t{}", c.kind, c.relative_path);
+                }
+                println!(
+                    "\nHost workspace is untouched. Run `hippo apply {}` to merge or `hippo discard {}` to drop.",
+                    summary.branch_name, summary.branch_name
+                );
+            }
+        }
+        Commands::Audit { workspace } => {
+            let audit_file = workspace.join(".hippo-state").join("audit.jsonl");
+            if !audit_file.exists() {
+                println!("No proxy audit events recorded yet.");
+            } else {
+                let raw = fs::read_to_string(audit_file)?;
+                for line in raw.lines() {
+                    println!("{line}");
+                }
+            }
+        }
+        Commands::Secret { action } => {
+            match action {
+                SecretCommands::Set { service } => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        eprint!("Paste secret for macOS Keychain service '{service}' (followed by Enter): ");
+                        let mut line = String::new();
+                        io::stdin().lock().read_line(&mut line)?;
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            return Err("secret cannot be empty".into());
+                        }
+                        hippo_proxy::store_macos_keychain_secret(&service, trimmed)?;
+                        println!("Saved secret in macOS Keychain under service '{service}'.");
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = (service, io::stdin());
+                        return Err(
+                        "Keychain storage helper is macOS-specific; set HIPPO_HOST_SECRET_<ENV_VAR> on Linux/Windows."
+                            .into(),
+                    );
+                    }
+                }
+            }
         }
         Commands::Mcp { action } => match action {
             McpCommands::Serve {

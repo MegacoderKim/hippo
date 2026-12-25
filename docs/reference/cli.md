@@ -95,6 +95,53 @@ hippo discard <BRANCH> [-w|--workspace <DIR>]
 
 ---
 
+## `hippo run`
+
+Executes an arbitrary command inside an isolated Copy-on-Write branch with a scrubbed environment (zero host secrets), OS-enforced filesystem/network sandboxing (XNU Seatbelt on macOS), and the live `hippo-proxy` HTTP-to-HTTPS Zero-Trust Gateway.
+
+```bash
+hippo run [-b|--branch <NAME>] [-w|--workspace <DIR>] [--hippofile <PATH>] -- <COMMAND>...
+```
+
+---
+
+## `hippo agent`
+
+Runs Hippo's built-in sandboxed coding agent loop through the Zero-Trust Proxy Gateway (`POST /https/<api_host><api_path>`), exposing confined workspace and sandboxed shell tools (`list_files`, `read_file`, `write_file`, `run_sandboxed_command`).
+
+```bash
+hippo agent "<PROMPT>" \
+  [-m|--model <MODEL>] \
+  [-b|--branch <NAME>] \
+  [--api-host <HOST>] \
+  [--api-path <PATH>] \
+  [--key-env <ENV_VAR>] \
+  [--keychain-service <SERVICE>] \
+  [--max-steps <N>]
+```
+
+---
+
+## `hippo audit`
+
+Prints the append-only outbound network and secret-injection audit trail recorded in `.hippo-state/audit.jsonl`.
+
+```bash
+hippo audit [-w|--workspace <DIR>]
+```
+
+---
+
+## `hippo secret`
+
+Stores a secret safely inside the host macOS login Keychain reading from `stdin` (avoiding shell history and `.env` files).
+
+```bash
+hippo secret set <SERVICE_NAME>
+```
+
+---
+
 ## `hippo mcp`
 
 Starts the live stdio MCP server or prints the JSON tool definitions.
