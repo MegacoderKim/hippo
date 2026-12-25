@@ -1,13 +1,23 @@
-# Hippo
+<p align="center">
+  <img src="docs/assets/logo.png" alt="Hippo Logo" width="160" />
+</p>
 
-**AI-First Virtualization & Autonomous Agent Sandbox Runtime** — built in Rust for **macOS → Linux → Windows**.
+<h1 align="center">Hippo</h1>
 
-[![CI](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml)
-[![Docs](https://github.com/MegacoderKim/hippo/actions/workflows/docs.yml/badge.svg)](https://megacoderkim.github.io/hippo/)
-[![Security & License Audit](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml)
-[![License: Open-Core (Apache-2.0 + EE)](https://img.shields.io/badge/license-Apache--2.0%20%2B%20EE-blue.svg)](./LICENSING.md)
+<p align="center">
+  <strong>AI-First Virtualization &amp; Autonomous Agent Sandbox Runtime</strong> — built in Rust for <strong>macOS → Linux → Windows</strong>.
+</p>
 
-**Documentation:** [https://megacoderkim.github.io/hippo/](https://megacoderkim.github.io/hippo/)
+<p align="center">
+  <a href="https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml"><img src="https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://megacoderkim.github.io/hippo/"><img src="https://github.com/MegacoderKim/hippo/actions/workflows/docs.yml/badge.svg" alt="Docs" /></a>
+  <a href="https://github.com/MegacoderKim/hippo/actions/workflows/security.yml"><img src="https://github.com/MegacoderKim/hippo/actions/workflows/security.yml/badge.svg" alt="Security &amp; License Audit" /></a>
+  <a href="./LICENSING.md"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20EE-blue.svg" alt="License: Open-Core" /></a>
+</p>
+
+<p align="center">
+  <strong>Documentation:</strong> <a href="https://megacoderkim.github.io/hippo/">https://megacoderkim.github.io/hippo/</a>
+</p>
 
 ## Why Hippo?
 

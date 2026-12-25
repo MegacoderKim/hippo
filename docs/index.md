@@ -1,3 +1,7 @@
+<div align="center" markdown>
+
+![Hippo Logo](assets/logo.png){ width="160" }
+
 # Hippo
 
 **AI-First Virtualization & Autonomous Agent Sandbox Runtime** — built in safe Rust across **macOS → Linux → Windows**.
@@ -5,6 +9,8 @@
 [![CI](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/ci.yml)
 [![Security & License Audit](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml/badge.svg)](https://github.com/MegacoderKim/hippo/actions/workflows/security.yml)
 [![License: Open-Core](https://img.shields.io/badge/license-Apache--2.0%20%2B%20EE-blue.svg)](architecture/open-core.md)
+
+</div>
 
 Autonomous coding agents, IDE assistants, and multimodal computer-use agents execute arbitrary shell scripts, install third-party packages, and drive browsers. Running them directly on a host workstation exposes `~/.ssh`, cloud credentials, browser cookies, and repositories to prompt-injection exfiltration and accidental corruption.
 
