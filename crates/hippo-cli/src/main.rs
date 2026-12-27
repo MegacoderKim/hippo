@@ -6,9 +6,10 @@ use agent::{
 use clap::{Parser, Subcommand};
 use hippo_core::Hippofile;
 use hippo_mcp::McpServer;
-use hippo_proxy::gateway::{GatewayConfig, RunningGateway};
+use hippo_proxy::gateway::{read_audit_jsonl, GatewayConfig, RunningGateway};
 use hippo_proxy::ZeroTrustBroker;
 use hippo_snap::BranchStore;
+use hippo_vmm::registry::VmRegistry;
 use hippo_vmm::sandbox::{run_in_sandbox, SandboxExecConfig};
 use std::fs;
 use std::path::PathBuf;
@@ -72,6 +73,9 @@ enum Commands {
         /// Overwrite even if host files changed since the fork baseline
         #[arg(short, long)]
         force: bool,
+        /// Automatically discard the CoW branch after a successful apply
+        #[arg(short, long)]
+        discard: bool,
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
     },
@@ -80,6 +84,24 @@ enum Commands {
         branch: String,
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
+    },
+    /// Clean up unchanged CoW branches (or --all) and stopped VM records in .hippo-state
+    Prune {
+        /// Also remove branches that have unmerged file changes
+        #[arg(short, long)]
+        all: bool,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Show tracked VMs and active CoW workspace branches
+    Ps {
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Manage persisted VM lifecycle entries in .hippo-state/vms.json
+    Vm {
+        #[command(subcommand)]
+        action: VmCommands,
     },
     /// Execute an arbitrary command inside an isolated Copy-on-Write branch & zero-trust network proxy
     Run {
@@ -137,6 +159,15 @@ enum Commands {
     Audit {
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
+        /// Show only the last N audit events
+        #[arg(short = 'n', long)]
+        tail: Option<usize>,
+        /// Show only blocked domain / exfiltration events
+        #[arg(long)]
+        blocked_only: bool,
+        /// Output raw JSONL lines instead of formatted summary rows
+        #[arg(long)]
+        json: bool,
     },
     /// Manage host system keychain secrets used by hippo-proxy (never exposed to guests)
     Secret {
@@ -151,10 +182,47 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum VmCommands {
+    /// Boot and register a VM from Hippofile.toml (enforces 2-macOS-guest host kernel cap)
+    Boot {
+        /// Optional CoW branch name to create/attach
+        #[arg(short, long)]
+        branch: Option<String>,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, default_value = "Hippofile.toml")]
+        hippofile: PathBuf,
+    },
+    /// Mark a tracked VM instance as stopped
+    Stop {
+        vm_id: String,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Remove stopped VM records from .hippo-state/vms.json
+    Prune {
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum SecretCommands {
     /// Store a secret in the macOS login Keychain reading from stdin (avoids shell history leakage)
     Set {
         /// Keychain service identifier (e.g. 'hippo.openrouter.api_key')
+        service: String,
+    },
+    /// Inspect which Hippofile.toml secrets are loaded in the host vault (redacted; never prints values)
+    Status {
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, default_value = "Hippofile.toml")]
+        hippofile: PathBuf,
+    },
+    /// Delete a secret from the macOS login Keychain
+    Delete {
+        /// Keychain service identifier to remove
         service: String,
     },
 }
@@ -313,6 +381,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Apply {
             branch,
             force,
+            discard,
             workspace,
         } => {
             let store = BranchStore::new(&workspace)?;
@@ -321,12 +390,117 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Applied '{}' (+{} added, ~{} modified, -{} deleted)",
                 report.branch_name, report.added, report.modified, report.deleted
             );
+            if discard {
+                store.discard_branch(&branch)?;
+                println!("Discarded branch '{branch}'.");
+            }
         }
         Commands::Discard { branch, workspace } => {
             let store = BranchStore::new(&workspace)?;
             store.discard_branch(&branch)?;
             println!("Discarded branch '{branch}'.");
         }
+        Commands::Prune { all, workspace } => {
+            let store = BranchStore::new(&workspace)?;
+            let pruned_branches = store.prune_branches(all)?;
+            let reg = VmRegistry::new(&workspace)?;
+            let pruned_vms = reg.prune_stopped()?;
+            println!(
+                "Pruned {} CoW branch(es) and {} stopped VM record(s).",
+                pruned_branches.len(),
+                pruned_vms
+            );
+            for b in pruned_branches {
+                println!("  discarded branch: {b}");
+            }
+        }
+        Commands::Ps { workspace } => {
+            let reg = VmRegistry::new(&workspace)?;
+            let vms = reg.list()?;
+            println!("=== Tracked VMs ({}) ===", vms.len());
+            if vms.is_empty() {
+                println!("  (none)");
+            } else {
+                println!(
+                    "  {:<24} {:<10} {:<16} {:<6} BRANCH",
+                    "VM ID", "STATE", "GUEST/ENGINE", "CID"
+                );
+                for v in vms {
+                    println!(
+                        "  {:<24} {:<10} {:<16} {:<6} {}",
+                        v.instance.id,
+                        format!("{:?}", v.instance.state),
+                        format!(
+                            "{:?}/{:?}",
+                            v.instance.spec.guest_os, v.instance.spec.engine
+                        ),
+                        v.instance.vsock_cid,
+                        v.branch_name.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+
+            let store = BranchStore::new(&workspace)?;
+            let branches = store.list_branches()?;
+            println!("\n=== CoW Branches ({}) ===", branches.len());
+            if branches.is_empty() {
+                println!("  (none)");
+            } else {
+                println!("  {:<24} {:<6} {:<9} PATH", "BRANCH", "COW", "CHANGES");
+                for b in branches {
+                    let changes = store
+                        .diff_branch(&b.branch_name)
+                        .map(|d| d.len())
+                        .unwrap_or(0);
+                    println!(
+                        "  {:<24} {:<6} {:<9} {}",
+                        b.branch_name,
+                        b.used_native_cow,
+                        changes,
+                        b.branch_path.display()
+                    );
+                }
+            }
+        }
+        Commands::Vm { action } => match action {
+            VmCommands::Boot {
+                branch,
+                workspace,
+                hippofile,
+            } => {
+                let spec = if hippofile.exists() {
+                    Hippofile::from_file(&hippofile)?
+                } else {
+                    Hippofile::synthesize_for_project(&workspace)
+                };
+                if let Some(ref bname) = branch {
+                    let store = BranchStore::new(&workspace)?;
+                    if store.load_branch(bname).is_err() {
+                        store.create_branch(bname)?;
+                    }
+                }
+                let reg = VmRegistry::new(&workspace)?;
+                let vm = reg.boot(spec, branch, None)?;
+                println!(
+                    "Booted VM '{}' (cid={}, guest={:?}, engine={:?}, branch={})",
+                    vm.instance.id,
+                    vm.instance.vsock_cid,
+                    vm.instance.spec.guest_os,
+                    vm.instance.spec.engine,
+                    vm.branch_name.as_deref().unwrap_or("-")
+                );
+            }
+            VmCommands::Stop { vm_id, workspace } => {
+                let reg = VmRegistry::new(&workspace)?;
+                let stopped = reg.stop(&vm_id)?;
+                println!("Stopped VM '{}'.", stopped.instance.id);
+            }
+            VmCommands::Prune { workspace } => {
+                let reg = VmRegistry::new(&workspace)?;
+                let count = reg.prune_stopped()?;
+                println!("Pruned {count} stopped VM record(s).");
+            }
+        },
         Commands::Run {
             branch,
             workspace,
@@ -511,44 +685,118 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Audit { workspace } => {
+        Commands::Audit {
+            workspace,
+            tail,
+            blocked_only,
+            json,
+        } => {
             let audit_file = workspace.join(".hippo-state").join("audit.jsonl");
-            if !audit_file.exists() {
-                println!("No proxy audit events recorded yet.");
+            let mut events = read_audit_jsonl(&audit_file)?;
+            if blocked_only {
+                events.retain(|e| !e.allowed);
+            }
+            if let Some(n) = tail {
+                if events.len() > n {
+                    events = events.split_off(events.len() - n);
+                }
+            }
+            if events.is_empty() {
+                println!("No matching proxy audit events recorded.");
+            } else if json {
+                for ev in events {
+                    println!("{}", serde_json::to_string(&ev)?);
+                }
             } else {
-                let raw = fs::read_to_string(audit_file)?;
-                for line in raw.lines() {
-                    println!("{line}");
+                println!(
+                    "{:<7} {:<20} {:<28} {:<18} REASON",
+                    "STATUS", "VM", "HOST", "SECRET"
+                );
+                for ev in events {
+                    let status = if ev.allowed { "ALLOW" } else { "BLOCK" };
+                    println!(
+                        "{:<7} {:<20} {:<28} {:<18} {}",
+                        status,
+                        ev.vm_id,
+                        ev.target_host,
+                        ev.secret_injected.as_deref().unwrap_or("-"),
+                        ev.reason
+                    );
                 }
             }
         }
-        Commands::Secret { action } => {
-            match action {
-                SecretCommands::Set { service } => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        use std::io::{self, BufRead};
-                        eprint!("Paste secret for macOS Keychain service '{service}' (followed by Enter): ");
-                        let mut line = String::new();
-                        io::stdin().lock().read_line(&mut line)?;
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            return Err("secret cannot be empty".into());
-                        }
-                        hippo_proxy::store_macos_keychain_secret(&service, trimmed)?;
-                        println!("Saved secret in macOS Keychain under service '{service}'.");
+        Commands::Secret { action } => match action {
+            SecretCommands::Set { service } => {
+                #[cfg(target_os = "macos")]
+                {
+                    use std::io::{self, BufRead};
+                    eprint!(
+                        "Paste secret for macOS Keychain service '{service}' (followed by Enter): "
+                    );
+                    let mut line = String::new();
+                    io::stdin().lock().read_line(&mut line)?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        return Err("secret cannot be empty".into());
                     }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        let _ = service;
-                        return Err(
+                    hippo_proxy::store_macos_keychain_secret(&service, trimmed)?;
+                    println!("Saved secret in macOS Keychain under service '{service}'.");
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = service;
+                    return Err(
                         "Keychain storage helper is macOS-specific; set HIPPO_HOST_SECRET_<ENV_VAR> on Linux/Windows."
                             .into(),
                     );
+                }
+            }
+            SecretCommands::Status {
+                workspace,
+                hippofile,
+            } => {
+                let spec = if hippofile.exists() {
+                    Hippofile::from_file(&hippofile)?
+                } else {
+                    Hippofile::synthesize_for_project(&workspace)
+                };
+                let broker = ZeroTrustBroker::from_system_vault(spec.clone());
+                if spec.secrets.is_empty() {
+                    println!("No [[secrets]] rules configured in manifest.");
+                } else {
+                    println!(
+                        "{:<24} {:<8} {:<28} KEYCHAIN_SERVICE",
+                        "ENV_VAR", "STATUS", "INJECT_HOST"
+                    );
+                    for s in &spec.secrets {
+                        let status = if broker.has_secret_for(&s.env_var) {
+                            "READY"
+                        } else {
+                            "MISSING"
+                        };
+                        println!(
+                            "{:<24} {:<8} {:<28} {}",
+                            s.env_var, status, s.inject_host, s.keychain_service
+                        );
                     }
                 }
             }
-        }
+            SecretCommands::Delete { service } => {
+                #[cfg(target_os = "macos")]
+                {
+                    hippo_proxy::delete_macos_keychain_secret(&service)?;
+                    println!("Deleted secret for service '{service}' from macOS Keychain.");
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = service;
+                    return Err(
+                        "Keychain delete helper is macOS-specific; unset HIPPO_HOST_SECRET_<ENV_VAR> on Linux/Windows."
+                            .into(),
+                    );
+                }
+            }
+        },
         Commands::Mcp { action } => match action {
             McpCommands::Serve {
                 workspace,

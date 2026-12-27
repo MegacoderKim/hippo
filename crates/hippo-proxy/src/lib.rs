@@ -83,6 +83,21 @@ pub fn store_macos_keychain_secret(service: &str, secret: &str) -> std::io::Resu
     }
 }
 
+/// Removes a secret from the host macOS login Keychain under `service`.
+#[cfg(target_os = "macos")]
+pub fn delete_macos_keychain_secret(service: &str) -> std::io::Result<()> {
+    let status = Command::new("/usr/bin/security")
+        .args(["delete-generic-password", "-s", service])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "macOS security delete-generic-password returned non-zero status",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn query_macos_keychain(service: &str) -> Option<String> {
     let output = Command::new("/usr/bin/security")
