@@ -123,10 +123,24 @@ hippo ps [-w|--workspace <DIR>]
 Manages persisted VM instances (enforcing the 2-macOS-guest host kernel limit across CLI runs).
 
 ```bash
-hippo vm boot [-b|--branch <NAME>] [-w|--workspace <DIR>] [--hippofile <PATH>]
+hippo vm boot [-b|--branch <NAME>] [--microvm] [-w|--workspace <DIR>] [--hippofile <PATH>]
 hippo vm exec <VM_ID> [--timeout <SECS>] [--via-guestd] [-w|--workspace <DIR>] -- <COMMAND>...
 hippo vm stop <VM_ID> [-w|--workspace <DIR>]
 hippo vm prune [-w|--workspace <DIR>]
+```
+
+---
+
+## `hippo rootfs`
+
+Stages and manages Linux rootfs directories under `.hippo-state/rootfs/` for `libkrun` micro-VMs (zero Docker dependency — pulls directly via OCI Registry HTTP API v2 or local `.tar`/`.tar.gz` archives).
+
+```bash
+hippo rootfs status [-w|--workspace <DIR>] [--hippofile <PATH>]
+hippo rootfs pull <IMAGE> [--name <NAME>] [-w|--workspace <DIR>]
+hippo rootfs import <TARBALL> --name <NAME> [-w|--workspace <DIR>]
+hippo rootfs list [-w|--workspace <DIR>]
+hippo rootfs remove <NAME> [-w|--workspace <DIR>]
 ```
 
 ---

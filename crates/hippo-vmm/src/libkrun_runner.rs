@@ -69,20 +69,11 @@ pub fn inspect_rootfs(spec: &Hippofile, workspace_root: &Path) -> RootfsStatus {
         return RootfsStatus::MissingPath(resolved);
     }
     if let Some(ref image) = rootfs.image {
-        let slug: String = image
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect();
+        let slug = crate::rootfs::sanitize_rootfs_slug(image);
         let expected_dir = workspace_root
             .join(".hippo-state")
             .join("rootfs")
-            .join(slug.trim_matches('-'));
+            .join(slug);
         if expected_dir.is_dir() {
             return RootfsStatus::Ready(expected_dir);
         }

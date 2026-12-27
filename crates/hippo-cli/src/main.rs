@@ -11,8 +11,14 @@ use hippo_proxy::gateway::{read_audit_jsonl, GatewayConfig, RunningGateway};
 use hippo_proxy::ZeroTrustBroker;
 use hippo_snap::BranchStore;
 use hippo_vmm::guest_bridge::LocalGuestBridge;
-use hippo_vmm::libkrun_runner::{enter_libkrun_microvm, LibkrunLaunchSpec};
+use hippo_vmm::libkrun_runner::{
+    build_libkrun_launch_spec, enter_libkrun_microvm, inspect_rootfs, LibkrunLaunchSpec,
+    RootfsStatus,
+};
 use hippo_vmm::registry::VmRegistry;
+use hippo_vmm::rootfs::{
+    list_staged_rootfs, pull_oci_image_to_rootfs, remove_staged_rootfs, stage_rootfs_from_tarball,
+};
 use hippo_vmm::sandbox::{run_in_sandbox, SandboxExecConfig};
 use hippo_vmm::VmState;
 use std::fs;
@@ -106,6 +112,11 @@ enum Commands {
     Vm {
         #[command(subcommand)]
         action: VmCommands,
+    },
+    /// Manage staged Linux rootfs images for libkrun micro-VMs (.hippo-state/rootfs/)
+    Rootfs {
+        #[command(subcommand)]
+        action: RootfsCommands,
     },
     /// Execute an arbitrary command inside an isolated Copy-on-Write branch & zero-trust network proxy
     Run {
@@ -206,6 +217,9 @@ enum VmCommands {
         /// Optional CoW branch name to create/attach
         #[arg(short, long)]
         branch: Option<String>,
+        /// Attempt to launch a live hardware-isolated libkrun micro-VM process (requires libkrun + staged [rootfs])
+        #[arg(long)]
+        microvm: bool,
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
         #[arg(long, default_value = "Hippofile.toml")]
@@ -235,6 +249,44 @@ enum VmCommands {
     },
     /// Remove stopped VM records from .hippo-state/vms.json
     Prune {
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum RootfsCommands {
+    /// Inspect [rootfs] readiness in Hippofile.toml and host libkrun availability
+    Status {
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, default_value = "Hippofile.toml")]
+        hippofile: PathBuf,
+    },
+    /// Pull an OCI Linux container image (e.g. 'alpine:3.21') into .hippo-state/rootfs/ (no Docker required)
+    Pull {
+        image: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Import a local .tar / .tar.gz Linux rootfs archive into .hippo-state/rootfs/
+    Import {
+        tarball: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// List staged rootfs directories in .hippo-state/rootfs/
+    List {
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Remove a staged rootfs directory
+    Remove {
+        name: String,
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
     },
@@ -513,6 +565,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Vm { action } => match action {
             VmCommands::Boot {
                 branch,
+                microvm,
                 workspace,
                 hippofile,
             } => {
@@ -528,7 +581,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let reg = VmRegistry::new(&workspace)?;
-                let vm = reg.boot(spec, branch, None)?;
+                let vm = reg.boot(spec.clone(), branch.clone(), None)?;
                 println!(
                     "Booted VM '{}' (cid={}, guest={:?}, engine={:?}, branch={})",
                     vm.instance.id,
@@ -537,6 +590,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     vm.instance.spec.engine,
                     vm.branch_name.as_deref().unwrap_or("-")
                 );
+                if microvm {
+                    let ws_canon = fs::canonicalize(&workspace)?;
+                    let Some(krun_path) = hippo_vmm_sys::probe_libkrun_library() else {
+                        return Err(
+                            "libkrun library not installed. Install with `brew install slp/krun/libkrun` on macOS or your Linux package manager (or set HIPPO_LIBKRUN_PATH)."
+                                .into(),
+                        );
+                    };
+                    let rootfs_dir = match inspect_rootfs(&spec, &ws_canon) {
+                        RootfsStatus::Ready(p) => p,
+                        RootfsStatus::ImageNotStaged { image, .. } => {
+                            return Err(format!(
+                                "rootfs image '{image}' is not staged yet. Run: hippo rootfs pull {image}"
+                            )
+                            .into());
+                        }
+                        RootfsStatus::MissingPath(p) => {
+                            return Err(format!(
+                                "configured rootfs_path does not exist: {}",
+                                p.display()
+                            )
+                            .into());
+                        }
+                        RootfsStatus::NotConfigured => {
+                            return Err(
+                                "no [rootfs] section configured in Hippofile.toml (set image = \"alpine:3.21\" or rootfs_path = \"...\")"
+                                    .into(),
+                            );
+                        }
+                    };
+
+                    let store = BranchStore::new(&ws_canon)?;
+                    let bname = vm
+                        .branch_name
+                        .clone()
+                        .unwrap_or_else(|| vm.instance.id.clone());
+                    let wb = match store.load_branch(&bname) {
+                        Ok(b) => b,
+                        Err(_) => store.create_branch(&bname)?,
+                    };
+                    let runtime_dir = ws_canon
+                        .join(".hippo-state")
+                        .join("sandbox-runtime")
+                        .join(&vm.instance.id);
+                    fs::create_dir_all(&runtime_dir)?;
+
+                    let broker = ZeroTrustBroker::from_system_vault(spec.clone());
+                    let guestd_exec = spec
+                        .rootfs
+                        .as_ref()
+                        .and_then(|r| r.guestd_path.as_deref())
+                        .unwrap_or("/bin/sh");
+                    let launch = build_libkrun_launch_spec(
+                        &spec,
+                        &rootfs_dir,
+                        &wb.branch_path,
+                        &runtime_dir,
+                        &broker.guest_safe_env(),
+                        guestd_exec,
+                        &[],
+                    )?;
+                    let cfg_path = runtime_dir.join("libkrun.json");
+                    fs::write(&cfg_path, serde_json::to_vec_pretty(&launch)?)?;
+                    let current_exe = std::env::current_exe()?;
+                    let child = std::process::Command::new(current_exe)
+                        .arg("__libkrun-enter")
+                        .arg("--config-json")
+                        .arg(&cfg_path)
+                        .spawn()?;
+                    println!(
+                        "Launched libkrun micro-VM child PID {} via {} (rootfs: {})",
+                        child.id(),
+                        krun_path,
+                        rootfs_dir.display()
+                    );
+                }
             }
             VmCommands::Exec {
                 vm_id,
@@ -660,6 +789,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let reg = VmRegistry::new(&workspace)?;
                 let count = reg.prune_stopped()?;
                 println!("Pruned {count} stopped VM record(s).");
+            }
+        },
+        Commands::Rootfs { action } => match action {
+            RootfsCommands::Status {
+                workspace,
+                hippofile,
+            } => {
+                let ws_canon = fs::canonicalize(&workspace)?;
+                let spec = if hippofile.exists() {
+                    Hippofile::from_file(&hippofile)?
+                } else {
+                    Hippofile::synthesize_for_project(&ws_canon)
+                };
+                let caps = hippo_vmm_sys::probe_host_capabilities();
+                println!(
+                    "libkrun Library : {}",
+                    caps.libkrun_library
+                        .as_deref()
+                        .unwrap_or("NOT INSTALLED (brew install slp/krun/libkrun)")
+                );
+                match inspect_rootfs(&spec, &ws_canon) {
+                    RootfsStatus::Ready(p) => println!("Rootfs Status   : READY ({})", p.display()),
+                    RootfsStatus::MissingPath(p) => {
+                        println!("Rootfs Status   : MISSING PATH ({})", p.display())
+                    }
+                    RootfsStatus::ImageNotStaged {
+                        image,
+                        expected_dir,
+                    } => {
+                        println!("Rootfs Status   : NOT STAGED (image '{image}')");
+                        println!("Expected Dir    : {}", expected_dir.display());
+                        println!("Next Step       : hippo rootfs pull {image}");
+                    }
+                    RootfsStatus::NotConfigured => {
+                        println!("Rootfs Status   : NOT CONFIGURED in Hippofile.toml ([rootfs])");
+                    }
+                }
+            }
+            RootfsCommands::Pull {
+                image,
+                name,
+                workspace,
+            } => {
+                println!("Pulling OCI Linux image '{image}'...");
+                let staged = pull_oci_image_to_rootfs(&image, &workspace, name.as_deref())?;
+                println!(
+                    "Staged rootfs '{}' at {} ({} layer(s), arch={})",
+                    staged.name,
+                    staged.path.display(),
+                    staged.layers_extracted,
+                    staged.arch
+                );
+            }
+            RootfsCommands::Import {
+                tarball,
+                name,
+                workspace,
+            } => {
+                let staged = stage_rootfs_from_tarball(&tarball, &workspace, &name)?;
+                println!(
+                    "Imported rootfs '{}' -> {} (source: {})",
+                    staged.name,
+                    staged.path.display(),
+                    staged.source
+                );
+            }
+            RootfsCommands::List { workspace } => {
+                let list = list_staged_rootfs(&workspace)?;
+                if list.is_empty() {
+                    println!("No staged rootfs directories in .hippo-state/rootfs.");
+                } else {
+                    println!("{:<28} {:<8} {:<8} SOURCE", "NAME", "ARCH", "LAYERS");
+                    for r in list {
+                        println!(
+                            "{:<28} {:<8} {:<8} {}",
+                            r.name, r.arch, r.layers_extracted, r.source
+                        );
+                    }
+                }
+            }
+            RootfsCommands::Remove { name, workspace } => {
+                remove_staged_rootfs(&workspace, &name)?;
+                println!("Removed staged rootfs '{name}'.");
             }
         },
         Commands::Run {
