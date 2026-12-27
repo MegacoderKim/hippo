@@ -2,6 +2,7 @@ mod agent;
 
 use agent::{
     ensure_provider_policy, run_coding_agent, run_parallel_coding_agents, AgentRunOptions,
+    ProviderPreset,
 };
 use clap::{Parser, Subcommand};
 use hippo_core::Hippofile;
@@ -123,9 +124,12 @@ enum Commands {
     Agent {
         /// Coding or system task prompt for the sandboxed agent
         prompt: String,
-        /// Model identifier on the OpenAI/OpenRouter-compatible provider
-        #[arg(short, long, default_value = "openrouter/auto")]
-        model: String,
+        /// Provider preset configuring default host, path, key env, keychain service, and model
+        #[arg(long, value_enum, default_value_t = ProviderPreset::Openrouter)]
+        provider: ProviderPreset,
+        /// Model identifier override (defaults to the selected --provider preset model)
+        #[arg(short, long)]
+        model: Option<String>,
         /// CoW branch name to create or reuse (or prefix when --count > 1)
         #[arg(short, long, default_value = "agent-task")]
         branch: String,
@@ -135,18 +139,18 @@ enum Commands {
         /// Optional verification command (e.g. 'cargo test') run inside each branch after completion
         #[arg(long)]
         verify: Option<String>,
-        /// Upstream HTTPS API hostname
-        #[arg(long, default_value = "openrouter.ai")]
-        api_host: String,
-        /// Upstream chat-completions path
-        #[arg(long, default_value = "/api/v1/chat/completions")]
-        api_path: String,
-        /// Host secret environment variable name (scrubbed to dummy placeholder inside sandbox)
-        #[arg(long, default_value = "OPENROUTER_API_KEY")]
-        key_env: String,
-        /// Host system keychain service name
-        #[arg(long, default_value = "hippo.openrouter.api_key")]
-        keychain_service: String,
+        /// Upstream API hostname override (defaults to --provider preset)
+        #[arg(long)]
+        api_host: Option<String>,
+        /// Upstream chat-completions path override (defaults to --provider preset)
+        #[arg(long)]
+        api_path: Option<String>,
+        /// Host secret environment variable name override (defaults to --provider preset)
+        #[arg(long)]
+        key_env: Option<String>,
+        /// Host system keychain service name override (defaults to --provider preset)
+        #[arg(long)]
+        keychain_service: Option<String>,
         /// Maximum agent tool-calling turns
         #[arg(long, default_value_t = 8)]
         max_steps: usize,
@@ -586,6 +590,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Agent {
             prompt,
+            provider,
             model,
             branch,
             count,
@@ -598,16 +603,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             workspace,
             hippofile,
         } => {
+            let defaults = provider.defaults();
             let opts = AgentRunOptions {
                 workspace: workspace.clone(),
                 hippofile,
                 branch_name: branch.clone(),
                 prompt,
-                model,
-                api_host,
-                api_path,
-                key_env,
-                keychain_service,
+                model: model.unwrap_or_else(|| defaults.model.to_string()),
+                api_host: api_host.unwrap_or_else(|| defaults.api_host.to_string()),
+                api_path: api_path.unwrap_or_else(|| defaults.api_path.to_string()),
+                key_env: key_env.unwrap_or_else(|| defaults.key_env.to_string()),
+                keychain_service: keychain_service
+                    .unwrap_or_else(|| defaults.keychain_service.to_string()),
+                requires_api_key: defaults.requires_api_key,
+                local_http_upstream: defaults.local_http_upstream,
                 max_steps,
                 verify_command: verify,
                 loopback_test_authority: None,

@@ -1,3 +1,4 @@
+use clap::ValueEnum;
 use hippo_core::{Hippofile, SecretRule};
 use hippo_proxy::gateway::{GatewayConfig, RunningGateway};
 use hippo_proxy::ZeroTrustBroker;
@@ -8,6 +9,69 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProviderPreset {
+    Openrouter,
+    Openai,
+    Gemini,
+    Ollama,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderDefaults {
+    pub model: &'static str,
+    pub api_host: &'static str,
+    pub api_path: &'static str,
+    pub key_env: &'static str,
+    pub keychain_service: &'static str,
+    pub requires_api_key: bool,
+    pub local_http_upstream: bool,
+}
+
+impl ProviderPreset {
+    pub fn defaults(self) -> ProviderDefaults {
+        match self {
+            ProviderPreset::Openrouter => ProviderDefaults {
+                model: "openrouter/auto",
+                api_host: "openrouter.ai",
+                api_path: "/api/v1/chat/completions",
+                key_env: "OPENROUTER_API_KEY",
+                keychain_service: "hippo.openrouter.api_key",
+                requires_api_key: true,
+                local_http_upstream: false,
+            },
+            ProviderPreset::Openai => ProviderDefaults {
+                model: "gpt-4o-mini",
+                api_host: "api.openai.com",
+                api_path: "/v1/chat/completions",
+                key_env: "OPENAI_API_KEY",
+                keychain_service: "hippo.openai.api_key",
+                requires_api_key: true,
+                local_http_upstream: false,
+            },
+            ProviderPreset::Gemini => ProviderDefaults {
+                model: "gemini-2.5-flash",
+                api_host: "generativelanguage.googleapis.com",
+                api_path: "/v1beta/openai/chat/completions",
+                key_env: "GEMINI_API_KEY",
+                keychain_service: "hippo.gemini.api_key",
+                requires_api_key: true,
+                local_http_upstream: false,
+            },
+            ProviderPreset::Ollama => ProviderDefaults {
+                model: "qwen2.5-coder:7b",
+                api_host: "127.0.0.1:11434",
+                api_path: "/v1/chat/completions",
+                key_env: "OLLAMA_API_KEY",
+                keychain_service: "hippo.ollama.api_key",
+                requires_api_key: false,
+                local_http_upstream: true,
+            },
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AgentRunOptions {
@@ -20,6 +84,10 @@ pub struct AgentRunOptions {
     pub api_path: String,
     pub key_env: String,
     pub keychain_service: String,
+    /// When false (e.g., local Ollama), allows running without a host vault secret.
+    pub requires_api_key: bool,
+    /// When true (e.g., local Ollama at 127.0.0.1:11434), forwards via `/http/<api_host>` instead of HTTPS.
+    pub local_http_upstream: bool,
     pub max_steps: usize,
     /// Optional shell verification command (e.g. `cargo test`) run inside the branch after completion.
     pub verify_command: Option<String>,
@@ -91,7 +159,7 @@ pub fn run_coding_agent(
     );
 
     let broker = ZeroTrustBroker::from_system_vault(spec.clone());
-    if !broker.has_secret_for(&opts.key_env) {
+    if opts.requires_api_key && !broker.has_secret_for(&opts.key_env) {
         return Err(format!(
             "No host secret found for '{}'.\n\
              Store it safely in your macOS Keychain (never enters guest RAM):\n\
@@ -108,7 +176,7 @@ pub fn run_coding_agent(
         .into_iter()
         .find(|(k, _)| k == &opts.key_env)
         .map(|(_, v)| v)
-        .ok_or("missing placeholder rule")?;
+        .unwrap_or_else(|| "hippo_placeholder_local_0001".to_string());
     let guest_env = broker.guest_safe_env();
 
     let store = BranchStore::new(&opts.workspace)?;
@@ -126,7 +194,8 @@ pub fn run_coding_agent(
         GatewayConfig {
             vm_id: format!("agent-{}", branch.branch_name),
             audit_jsonl_path: Some(audit_path),
-            allow_loopback_http_upstream: opts.loopback_test_authority.is_some(),
+            allow_loopback_http_upstream: opts.loopback_test_authority.is_some()
+                || opts.local_http_upstream,
         },
     )?;
 
@@ -157,7 +226,7 @@ pub fn run_coding_agent(
             "role": "system",
             "content": "You are an autonomous coding & systems agent executing inside an isolated Hippo Copy-on-Write sandbox branch. \
                         Host files outside your workspace and direct internet access are blocked by the OS kernel. \
-                        Use the provided tools (list_files, read_file, write_file, run_sandboxed_command) to inspect, build, edit, and verify your work cleanly, then give a concise summary."
+                        Use the provided tools (list_files, search_files, read_file, edit_file, write_file, run_sandboxed_command) to inspect, search, edit, build, and verify your work cleanly, then give a concise summary."
         }),
         json!({
             "role": "user",
@@ -179,6 +248,8 @@ pub fn run_coding_agent(
 
         let gateway_route = if let Some(ref loop_auth) = opts.loopback_test_authority {
             format!("/http/{loop_auth}{}", opts.api_path)
+        } else if opts.local_http_upstream {
+            format!("/http/{}{}", opts.api_host, opts.api_path)
         } else {
             format!("/https/{}{}", opts.api_host, opts.api_path)
         };
@@ -188,6 +259,7 @@ pub fn run_coding_agent(
             &gateway_route,
             &placeholder,
             &payload,
+            opts.loopback_test_authority.is_some(),
         )?;
 
         if let Some(err_obj) = resp_json.get("error") {
@@ -409,6 +481,80 @@ fn execute_sandboxed_tool(name: &str, args: &Value, cfg: &SandboxExecConfig) -> 
                 Err(e) => e,
             }
         }
+        "edit_file" => {
+            let Some(rel) = args.get("path").and_then(Value::as_str) else {
+                return "missing 'path'".into();
+            };
+            let Some(old_string) = args.get("old_string").and_then(Value::as_str) else {
+                return "missing 'old_string'".into();
+            };
+            let Some(new_string) = args.get("new_string").and_then(Value::as_str) else {
+                return "missing 'new_string'".into();
+            };
+            if old_string.is_empty() {
+                return "error: 'old_string' cannot be empty".into();
+            }
+            let replace_all = args
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match resolve_confined_path(&cfg.branch_dir, rel) {
+                Ok(p) => match fs::read_to_string(&p) {
+                    Ok(existing) => {
+                        let matches = existing.matches(old_string).count();
+                        if matches == 0 {
+                            return format!("error: old_string not found in '{rel}'");
+                        }
+                        if matches > 1 && !replace_all {
+                            return format!(
+                                "error: old_string matched {matches} times in '{rel}'; include more surrounding lines or pass replace_all: true"
+                            );
+                        }
+                        let updated = if replace_all {
+                            existing.replace(old_string, new_string)
+                        } else {
+                            existing.replacen(old_string, new_string, 1)
+                        };
+                        match fs::write(&p, &updated) {
+                            Ok(()) => format!(
+                                "replaced {} occurrence(s) in {rel} ({} bytes)",
+                                if replace_all { matches } else { 1 },
+                                updated.len()
+                            ),
+                            Err(e) => format!("error writing file: {e}"),
+                        }
+                    }
+                    Err(e) => format!("error reading file: {e}"),
+                },
+                Err(e) => e,
+            }
+        }
+        "search_files" => {
+            let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
+                return "missing 'pattern'".into();
+            };
+            if pattern.is_empty() {
+                return "error: 'pattern' cannot be empty".into();
+            }
+            let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            let max_matches = args
+                .get("max_matches")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 200) as usize;
+            match resolve_confined_path(&cfg.branch_dir, rel) {
+                Ok(root) => {
+                    let mut hits = Vec::new();
+                    search_files_recursive(&cfg.branch_dir, &root, pattern, max_matches, &mut hits);
+                    if hits.is_empty() {
+                        format!("no matches found for '{pattern}'")
+                    } else {
+                        truncate_str(&hits.join("\n"), 12_000)
+                    }
+                }
+                Err(e) => e,
+            }
+        }
         "write_file" => {
             let Some(rel) = args.get("path").and_then(Value::as_str) else {
                 return "missing 'path'".into();
@@ -489,38 +635,150 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
     format!("{}...\n[truncated]", &s[..end])
 }
 
+fn search_files_recursive(
+    branch_root: &Path,
+    cur: &Path,
+    pattern: &str,
+    max_matches: usize,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= max_matches {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(cur) else {
+        return;
+    };
+    if meta.is_file() {
+        let Ok(bytes) = fs::read(cur) else {
+            return;
+        };
+        if bytes.contains(&0) {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        let rel = cur
+            .strip_prefix(branch_root)
+            .unwrap_or(cur)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (idx, line) in text.lines().enumerate() {
+            if line.contains(pattern) {
+                out.push(format!("{rel}:{}: {}", idx + 1, line.trim_end()));
+                if out.len() >= max_matches {
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    if meta.is_dir() {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                if name == ".git" || name == "target" || name == ".hippo-state" {
+                    return None;
+                }
+                Some(e.path())
+            })
+            .collect();
+        paths.sort();
+        for p in paths {
+            search_files_recursive(branch_root, &p, pattern, max_matches, out);
+            if out.len() >= max_matches {
+                return;
+            }
+        }
+    }
+}
+
 fn post_json_via_gateway(
     gateway_addr: std::net::SocketAddr,
     gateway_route: &str,
     placeholder_token: &str,
     payload: &Value,
+    fast_retry_for_tests: bool,
 ) -> io::Result<Value> {
     let body = serde_json::to_vec(payload).map_err(io::Error::other)?;
+    let max_attempts = 3usize;
+    let mut last_err = io::Error::other("gateway request did not run");
+
+    for attempt in 1..=max_attempts {
+        match send_single_gateway_post(gateway_addr, gateway_route, placeholder_token, &body) {
+            Ok((status_code, json_val)) => {
+                let is_retryable = matches!(status_code, 429 | 502 | 503 | 504);
+                if is_retryable && attempt < max_attempts {
+                    let wait_ms = if fast_retry_for_tests {
+                        25 * attempt as u64
+                    } else {
+                        250 * (1u64 << (attempt - 1))
+                    };
+                    std::thread::sleep(Duration::from_millis(wait_ms));
+                    continue;
+                }
+                return Ok(json_val);
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt < max_attempts {
+                    let wait_ms = if fast_retry_for_tests {
+                        25 * attempt as u64
+                    } else {
+                        250 * (1u64 << (attempt - 1))
+                    };
+                    std::thread::sleep(Duration::from_millis(wait_ms));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn send_single_gateway_post(
+    gateway_addr: std::net::SocketAddr,
+    gateway_route: &str,
+    placeholder_token: &str,
+    body: &[u8],
+) -> io::Result<(u16, Value)> {
     let mut stream = TcpStream::connect(gateway_addr)?;
     write!(
         stream,
         "POST {gateway_route} HTTP/1.1\r\nHost: {gateway_addr}\r\nAuthorization: Bearer {placeholder_token}\r\nHTTP-Referer: https://megacoderkim.github.io/hippo/\r\nX-Title: Hippo Sandbox Runtime\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
-    stream.write_all(&body)?;
+    stream.write_all(body)?;
     stream.flush()?;
 
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
-    let body_offset = raw
+    let (hdr_end, sep_len) = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|p| p + 2))
-        .unwrap_or(0);
-    let json_slice = &raw[body_offset..];
-    serde_json::from_slice(json_slice).map_err(|e| {
+        .map(|p| (p, 4))
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2)))
+        .unwrap_or((0, 0));
+
+    let status_code = String::from_utf8_lossy(&raw[..hdr_end])
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(200);
+
+    let json_slice = &raw[hdr_end + sep_len..];
+    let parsed = serde_json::from_slice(json_slice).map_err(|e| {
         io::Error::other(format!(
             "invalid JSON from gateway ({}): {}",
             e,
             String::from_utf8_lossy(&raw)
         ))
-    })
+    })?;
+    Ok((status_code, parsed))
 }
 
 fn agent_tool_definitions() -> Value {
@@ -549,6 +807,39 @@ fn agent_tool_definitions() -> Value {
                         "path": { "type": "string" }
                     },
                     "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_files",
+                "description": "Search for a substring pattern across text files inside the isolated CoW branch, returning file:line matches.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string", "description": "Optional relative file or directory (default '.')" },
+                        "max_matches": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Replace an exact substring inside a file in the isolated CoW branch without rewriting the whole file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" },
+                        "replace_all": { "type": "boolean", "default": false }
+                    },
+                    "required": ["path", "old_string", "new_string"]
                 }
             }
         },
@@ -686,6 +977,8 @@ mod tests {
             api_path: "/api/v1/chat/completions".into(),
             key_env: "TEST_OR_KEY".into(),
             keychain_service: "hippo.test.or".into(),
+            requires_api_key: true,
+            local_http_upstream: false,
             max_steps: 4,
             verify_command: Some(if cfg!(target_os = "windows") {
                 "type created_by_agent.txt".into()
@@ -833,6 +1126,8 @@ mod tests {
                 api_path: "/api/v1/chat/completions".into(),
                 key_env: "TEST_RACE_KEY".into(),
                 keychain_service: "hippo.test.race".into(),
+                requires_api_key: true,
+                local_http_upstream: false,
                 max_steps: 4,
                 verify_command: Some(verify_cmd),
                 loopback_test_authority: Some(mock_addr.to_string()),
@@ -853,5 +1148,130 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn provider_presets_resolve_expected_defaults() {
+        let or = ProviderPreset::Openrouter.defaults();
+        assert_eq!(or.api_host, "openrouter.ai");
+        assert!(or.requires_api_key);
+        assert!(!or.local_http_upstream);
+
+        let oai = ProviderPreset::Openai.defaults();
+        assert_eq!(oai.api_host, "api.openai.com");
+        assert_eq!(oai.key_env, "OPENAI_API_KEY");
+
+        let gem = ProviderPreset::Gemini.defaults();
+        assert_eq!(gem.api_host, "generativelanguage.googleapis.com");
+        assert_eq!(gem.key_env, "GEMINI_API_KEY");
+
+        let ol = ProviderPreset::Ollama.defaults();
+        assert_eq!(ol.api_host, "127.0.0.1:11434");
+        assert!(!ol.requires_api_key);
+        assert!(ol.local_http_upstream);
+    }
+
+    #[test]
+    fn edit_file_and_search_files_enforce_confinement_and_uniqueness() {
+        let tmp = std::env::temp_dir().join(format!("hippo-tools-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("src/app.rs"), "let x = 1;\nlet y = 1;\n").unwrap();
+
+        let cfg = SandboxExecConfig {
+            branch_dir: tmp.clone(),
+            runtime_dir: tmp.join(".runtime"),
+            proxy_port: 1,
+            guest_env: vec![],
+            timeout_secs: Some(5),
+        };
+
+        let found = execute_sandboxed_tool("search_files", &json!({ "pattern": "let " }), &cfg);
+        assert!(found.contains("src/app.rs:1: let x = 1;"));
+        assert!(found.contains("src/app.rs:2: let y = 1;"));
+
+        let ambig = execute_sandboxed_tool(
+            "edit_file",
+            &json!({ "path": "src/app.rs", "old_string": "1", "new_string": "2" }),
+            &cfg,
+        );
+        assert!(ambig.contains("matched 2 times"));
+
+        let ok = execute_sandboxed_tool(
+            "edit_file",
+            &json!({ "path": "src/app.rs", "old_string": "let x = 1;", "new_string": "let x = 42;" }),
+            &cfg,
+        );
+        assert!(ok.contains("replaced 1 occurrence"));
+        assert_eq!(
+            fs::read_to_string(tmp.join("src/app.rs")).unwrap(),
+            "let x = 42;\nlet y = 1;\n"
+        );
+
+        let esc = execute_sandboxed_tool(
+            "edit_file",
+            &json!({ "path": "../escape.txt", "old_string": "a", "new_string": "b" }),
+            &cfg,
+        );
+        assert!(esc.contains("denied"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn post_json_via_gateway_retries_transient_429_before_succeeding() {
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut sock, _) = srv.accept().unwrap();
+                let mut reader = BufReader::new(&sock);
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut req_body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut req_body).unwrap();
+                }
+
+                let (status, body) = if attempt == 0 {
+                    (
+                        "429 Too Many Requests",
+                        br#"{"error":"rate_limited"}"#.as_slice(),
+                    )
+                } else {
+                    ("200 OK", br#"{"ok":true}"#.as_slice())
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(hdr.as_bytes()).unwrap();
+                sock.write_all(body).unwrap();
+                let _ = sock.flush();
+                let _ = sock.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let resp = post_json_via_gateway(
+            addr,
+            "/https/example.com/v1/chat/completions",
+            "hippo_placeholder_retry",
+            &json!({"model":"test"}),
+            true,
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(resp["ok"], true);
     }
 }
