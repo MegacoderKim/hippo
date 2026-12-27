@@ -55,9 +55,12 @@ enum Commands {
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
     },
-    /// Show Git-style filesystem diff for a tracked CoW branch
+    /// Show Git-style filesystem diff (or unified patch) for a tracked CoW branch
     Diff {
         branch: String,
+        /// Show full Git-style unified diff patch instead of file summary
+        #[arg(short, long)]
+        patch: bool,
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
     },
@@ -85,6 +88,9 @@ enum Commands {
         workspace: PathBuf,
         #[arg(long, default_value = "Hippofile.toml")]
         hippofile: PathBuf,
+        /// Optional wall-clock execution timeout in seconds
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Command and arguments to run inside the sandbox
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
@@ -198,6 +204,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             println!("Native CoW FS    : {}", caps.native_cow_fs);
             println!(
+                "Sandbox Isolation: {}",
+                hippo_vmm::sandbox::probe_sandbox_backend()
+            );
+            println!(
                 "macOS Guest Cap  : 2 concurrent (Virtualization.framework host kernel limit)"
             );
             println!("Linux Micro-VMs  : Unlimited parallel branches (libkrun / KVM)");
@@ -262,14 +272,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Diff { branch, workspace } => {
+        Commands::Diff {
+            branch,
+            patch,
+            workspace,
+        } => {
             let store = BranchStore::new(&workspace)?;
-            let changes = store.diff_branch(&branch)?;
-            if changes.is_empty() {
-                println!("No filesystem changes in branch '{branch}'.");
+            if patch {
+                let diff_text = store.diff_branch_patch(&branch)?;
+                if diff_text.is_empty() {
+                    println!("No filesystem changes in branch '{branch}'.");
+                } else {
+                    print!("{diff_text}");
+                }
             } else {
-                for c in changes {
-                    println!("{:?}\t{}", c.kind, c.relative_path);
+                let changes = store.diff_branch(&branch)?;
+                if changes.is_empty() {
+                    println!("No filesystem changes in branch '{branch}'.");
+                } else {
+                    for c in changes {
+                        println!("{:?}\t{}", c.kind, c.relative_path);
+                    }
                 }
             }
         }
@@ -294,6 +317,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             branch,
             workspace,
             hippofile,
+            timeout,
             command,
         } => {
             let base_spec = if hippofile.exists() {
@@ -307,6 +331,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "OPENROUTER_API_KEY",
                 "hippo.openrouter.api_key",
             );
+            let secret_rules = spec.secrets.clone();
             let broker = ZeroTrustBroker::from_system_vault(spec);
             let guest_env = broker.guest_safe_env();
 
@@ -327,6 +352,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
 
             let mut guest_env_with_urls = guest_env;
+            for rule in &secret_rules {
+                guest_env_with_urls.push((
+                    format!("HIPPO_GATEWAY_{}", rule.env_var),
+                    gateway.https_gateway_url(&rule.inject_host, ""),
+                ));
+            }
             guest_env_with_urls.push((
                 "OPENROUTER_BASE_URL".into(),
                 gateway.https_gateway_url("openrouter.ai", "/api/v1"),
@@ -341,6 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 runtime_dir: state_dir.join("sandbox-runtime").join(&wb.branch_name),
                 proxy_port: gateway.listen_addr().port(),
                 guest_env: guest_env_with_urls,
+                timeout_secs: timeout,
             };
 
             let res = run_in_sandbox(&cfg, &command[0], &command[1..])?;
@@ -352,8 +384,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let changes = store.diff_branch(&wb.branch_name)?;
             eprintln!(
-                "\n[hippo] Exit={} | KernelSandbox={} | Branch='{}' ({} file changes) | ProxyEvents={}",
+                "\n[hippo] Exit={} | TimedOut={} | Sandbox={} (kernel={}) | Branch='{}' ({} file changes) | ProxyEvents={}",
                 res.exit_code,
+                res.timed_out,
+                res.sandbox_backend,
                 res.kernel_enforced,
                 wb.branch_name,
                 changes.len(),
