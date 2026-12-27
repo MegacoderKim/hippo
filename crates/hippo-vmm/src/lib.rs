@@ -1,4 +1,5 @@
 pub mod guest_bridge;
+pub mod libkrun_runner;
 pub mod registry;
 pub mod sandbox;
 

@@ -62,8 +62,24 @@ impl LocalGuestBridge {
         #[cfg(unix)]
         {
             use std::os::unix::net::UnixListener;
+            use std::time::{SystemTime, UNIX_EPOCH};
             std::fs::create_dir_all(runtime_dir.as_ref())?;
-            let sock_path = std::fs::canonicalize(runtime_dir.as_ref())?.join("guestd.sock");
+            let preferred = std::fs::canonicalize(runtime_dir.as_ref())?.join("guestd.sock");
+            // macOS sockaddr_un.sun_path is limited to 104 bytes (SUN_LEN); fall back to a short
+            // /tmp socket path when the workspace path is deeply nested.
+            let sock_path = if preferred.as_os_str().len() < 96 {
+                preferred
+            } else {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                PathBuf::from(format!(
+                    "/tmp/hippo-gd-{}-{}.sock",
+                    std::process::id(),
+                    nanos
+                ))
+            };
             if sock_path.exists() {
                 let _ = std::fs::remove_file(&sock_path);
             }
@@ -190,6 +206,28 @@ mod tests {
             }
         );
 
+        bridge.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_guest_bridge_handles_deep_paths_exceeding_unix_sun_len() {
+        let tmp = std::env::temp_dir().join(format!("hippo-deep-sock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let branch = tmp.join("branch");
+        let deep_runtime = tmp
+            .join("very-long-directory-segment-one")
+            .join("very-long-directory-segment-two")
+            .join("very-long-directory-segment-three")
+            .join("sandbox-runtime");
+        fs::create_dir_all(&branch).unwrap();
+
+        let mut bridge = LocalGuestBridge::start(&branch, &deep_runtime).unwrap();
+        assert!(matches!(
+            bridge.call(&GuestRequest::Ping).unwrap(),
+            GuestResponse::Pong { .. }
+        ));
         bridge.stop();
         let _ = fs::remove_dir_all(&tmp);
     }

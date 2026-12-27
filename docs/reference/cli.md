@@ -124,6 +124,7 @@ Manages persisted VM instances (enforcing the 2-macOS-guest host kernel limit ac
 
 ```bash
 hippo vm boot [-b|--branch <NAME>] [-w|--workspace <DIR>] [--hippofile <PATH>]
+hippo vm exec <VM_ID> [--timeout <SECS>] [--via-guestd] [-w|--workspace <DIR>] -- <COMMAND>...
 hippo vm stop <VM_ID> [-w|--workspace <DIR>]
 hippo vm prune [-w|--workspace <DIR>]
 ```

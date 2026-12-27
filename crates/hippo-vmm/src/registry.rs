@@ -63,6 +63,14 @@ impl VmRegistry {
         Ok(self.load_state()?.vms)
     }
 
+    pub fn get(&self, vm_id: &str) -> io::Result<Option<PersistedVm>> {
+        Ok(self
+            .load_state()?
+            .vms
+            .into_iter()
+            .find(|v| v.instance.id == vm_id))
+    }
+
     pub fn active_macos_guests(&self) -> io::Result<usize> {
         let st = self.load_state()?;
         Ok(st
