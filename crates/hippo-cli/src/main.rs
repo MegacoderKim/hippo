@@ -1,10 +1,12 @@
 mod agent;
+mod completions;
 
 use agent::{
     ensure_provider_policy, run_coding_agent, run_parallel_coding_agents, AgentRunOptions,
     ProviderPreset,
 };
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use completions::{generate_completions, CompletionShell};
 use hippo_core::Hippofile;
 use hippo_mcp::McpServer;
 use hippo_proxy::gateway::{read_audit_jsonl, GatewayConfig, RunningGateway};
@@ -201,6 +203,11 @@ enum Commands {
     Mcp {
         #[command(subcommand)]
         action: McpCommands,
+    },
+    /// Generate shell completion scripts for bash, zsh, or fish
+    Completions {
+        #[arg(value_enum)]
+        shell: CompletionShell,
     },
     /// Internal child-process helper invoked to enter a configured libkrun micro-VM
     #[command(name = "__libkrun-enter", hide = true)]
@@ -1243,6 +1250,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&tools)?);
             }
         },
+        Commands::Completions { shell } => {
+            let cmd = Cli::command();
+            print!("{}", generate_completions(shell, &cmd));
+        }
         Commands::InternalLibkrunEnter { config_json } => {
             let raw = fs::read_to_string(&config_json)?;
             let launch: LibkrunLaunchSpec = serde_json::from_str(&raw)?;
