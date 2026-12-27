@@ -212,6 +212,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             println!("Native CoW FS    : {}", caps.native_cow_fs);
             println!(
+                "libkrun Micro-VM : {}",
+                caps.libkrun_library.as_deref().unwrap_or(
+                    "NOT INSTALLED (optional: `brew install slp/krun/libkrun` on macOS)"
+                )
+            );
+            println!(
                 "Sandbox Isolation: {}",
                 hippo_vmm::sandbox::probe_sandbox_backend()
             );

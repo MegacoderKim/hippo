@@ -1,3 +1,5 @@
+pub mod guest_bridge;
+pub mod registry;
 pub mod sandbox;
 
 use hippo_core::{GuestOs, HippoError, Hippofile, MAX_CONCURRENT_MACOS_GUESTS};
