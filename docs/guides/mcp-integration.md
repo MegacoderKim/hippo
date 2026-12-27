@@ -1,6 +1,6 @@
 # MCP Server & Coding Agent Integration
 
-Hippo includes a built-in **Model Context Protocol (MCP)** server (`hippo mcp serve`) speaking newline-delimited JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`) over `stdio`.
+Hippo includes a built-in **Model Context Protocol (MCP)** server (`hippo mcp serve`) speaking newline-delimited JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`) over `stdio` or a multi-client Unix domain socket (`--unix /tmp/hippo-mcp.sock`).
 
 ## Client Configuration
 

@@ -336,12 +336,15 @@ enum ProxyCommands {
 
 #[derive(Subcommand)]
 enum McpCommands {
-    /// Start the live JSON-RPC 2.0 MCP server over stdio for MCP-compatible AI agents
+    /// Start the live JSON-RPC 2.0 MCP server over stdio (or a multi-client Unix domain socket)
     Serve {
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
         #[arg(long, default_value = "Hippofile.toml")]
         hippofile: PathBuf,
+        /// Optional Unix domain socket path for multi-client daemon mode instead of stdio
+        #[arg(long)]
+        unix: Option<PathBuf>,
     },
     /// Print built-in MCP tool schemas as JSON
     Tools,
@@ -1017,11 +1020,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let store = BranchStore::new(&workspace)?;
                 let changes = store.diff_branch(&summary.branch_name)?;
                 println!(
-                    "\n=== CoW Branch '{}' Diff ({} files, {} proxy calls, {} steps) ===",
+                    "\n=== CoW Branch '{}' Diff ({} files, {} proxy calls, {} steps, {} tokens [in={} out={}], {}ms) ===",
                     summary.branch_name,
                     changes.len(),
                     summary.proxy_requests,
-                    summary.steps_taken
+                    summary.steps_taken,
+                    summary.total_tokens,
+                    summary.prompt_tokens,
+                    summary.completion_tokens,
+                    summary.elapsed_ms
                 );
                 if changes.is_empty() {
                     println!("  (no workspace files modified)");
@@ -1041,8 +1048,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     results.len()
                 );
                 println!(
-                    "{:<22} {:<8} {:<6} {:<8} {:<7}",
-                    "BRANCH", "STATUS", "STEPS", "CHANGES", "PROXY"
+                    "{:<22} {:<8} {:<6} {:<8} {:<7} {:<8} TIME",
+                    "BRANCH", "STATUS", "STEPS", "CHANGES", "PROXY", "TOKENS"
                 );
                 for r in &results {
                     let status = if r.error.is_some() {
@@ -1055,8 +1062,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "DONE"
                     };
                     println!(
-                        "{:<22} {:<8} {:<6} {:<8} {:<7}",
-                        r.branch_name, status, r.steps_taken, r.changed_files, r.proxy_requests
+                        "{:<22} {:<8} {:<6} {:<8} {:<7} {:<8} {}ms",
+                        r.branch_name,
+                        status,
+                        r.steps_taken,
+                        r.changed_files,
+                        r.proxy_requests,
+                        r.total_tokens,
+                        r.elapsed_ms
                     );
                     if let Some(ref err) = r.error {
                         eprintln!("  [{}] error: {err}", r.branch_name);
@@ -1236,6 +1249,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             McpCommands::Serve {
                 workspace,
                 hippofile,
+                unix,
             } => {
                 let spec = if hippofile.exists() {
                     Hippofile::from_file(&hippofile)?
@@ -1243,7 +1257,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Hippofile::synthesize_for_project(&workspace)
                 };
                 let mut server = McpServer::new(&workspace, spec);
-                server.serve_stdio()?;
+                if let Some(sock_path) = unix {
+                    #[cfg(unix)]
+                    {
+                        eprintln!(
+                            "[hippo-mcp] listening on unix://{} (workspace: {})",
+                            sock_path.display(),
+                            workspace.display()
+                        );
+                        server.serve_unix(&sock_path)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = sock_path;
+                        return Err("MCP --unix socket mode is supported on macOS and Linux; omit --unix for stdio mode on Windows.".into());
+                    }
+                } else {
+                    server.serve_stdio()?;
+                }
             }
             McpCommands::Tools => {
                 let tools = hippo_mcp::builtin_mcp_tools();
