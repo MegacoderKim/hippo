@@ -155,6 +155,7 @@ dependencies = [
  "hippo-proxy",
  "hippo-snap",
  "hippo-vmm",
+ "hippo-vmm-sys",
  "serde",
  "serde_json",
 ]

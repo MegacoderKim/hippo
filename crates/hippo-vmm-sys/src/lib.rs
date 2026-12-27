@@ -65,6 +65,39 @@ mod macos_ffi {
         }
     }
 
+    /// Performs an APFS CoW clone of `src` to `dst`.
+    /// When cloning a workspace directory into a nested worktree (e.g. `.hippo-state/worktrees/<name>`)
+    /// or when `.hippo-state`/`target` exist at the top level, clones each top-level entry individually
+    /// via `clonefile(2)` so APFS never rejects the nested destination with `EINVAL` and skips state/build dirs.
+    pub fn apfs_clone_tree(src: &Path, dst: &Path) -> io::Result<()> {
+        let meta = std::fs::symlink_metadata(src)?;
+        if !meta.is_dir() {
+            return apfs_clonefile(src, dst);
+        }
+        let needs_entry_clone = dst.starts_with(src)
+            || src.join(".hippo-state").exists()
+            || src.join("target").exists();
+        if !needs_entry_clone {
+            return apfs_clonefile(src, dst);
+        }
+
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == ".hippo-state" || name == "target" {
+                continue;
+            }
+            let s = entry.path();
+            let d = dst.join(name);
+            if let Err(err) = apfs_clonefile(&s, &d) {
+                let _ = std::fs::remove_dir_all(dst);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     pub fn hypervisor_framework_supported() -> bool {
         let Ok(name) = CString::new("kern.hv_support") else {
             return false;
@@ -550,7 +583,7 @@ pub fn probe_libkrun_library() -> Option<String> {
 pub fn try_native_cow_clone(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        macos_ffi::apfs_clonefile(src, dst)
+        macos_ffi::apfs_clone_tree(src, dst)
     }
     #[cfg(target_os = "linux")]
     {

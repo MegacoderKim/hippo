@@ -158,6 +158,7 @@ mod tests {
                 default_policy: EgressDefault::Deny,
                 allow_domains: vec![],
             },
+            rootfs: None,
             secrets: vec![],
         }
     }

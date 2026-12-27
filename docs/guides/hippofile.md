@@ -24,7 +24,14 @@ allow_domains = [
     "crates.io",
     "static.crates.io",
     "index.crates.io",
+    "*.github.com",         # Strict subdomain wildcard matching
 ]
+
+# Optional micro-VM Linux rootfs & guest daemon configuration
+[rootfs]
+image = "ghcr.io/megacoderkim/hippo-linux-dev:latest"
+guestd_path = "/usr/local/bin/hippo-guestd"
+vsock_port = 5190
 
 [[secrets]]
 env_var = "AI_API_KEY"
