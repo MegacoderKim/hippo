@@ -223,3 +223,15 @@ hippo mcp serve [-w|--workspace <DIR>] [--hippofile <PATH>]
 # Dump MCP tool schemas as formatted JSON
 hippo mcp tools
 ```
+
+---
+
+## `hippo completions`
+
+Generates dynamic shell completion scripts (`bash`, `zsh`, `fish`).
+
+```bash
+hippo completions zsh
+hippo completions bash
+hippo completions fish
+```

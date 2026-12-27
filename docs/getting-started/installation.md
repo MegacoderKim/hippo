@@ -12,7 +12,30 @@ Hippo runs natively across **macOS** (primary beachhead), **Linux**, and **Windo
 
 ---
 
-## Option 1: Build from Source with Cargo (Recommended Today)
+## Option 1: One-Line Installer (macOS ARM64 & Linux x86_64)
+
+Downloads the latest tagged release archive, verifies `SHA256SUMS.txt`, and installs `hippo` to `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MegacoderKim/hippo/main/scripts/install.sh | sh
+```
+
+Enable shell tab-completions for your shell:
+
+```bash
+# Zsh
+eval "$(hippo completions zsh)"
+
+# Bash
+eval "$(hippo completions bash)"
+
+# Fish
+hippo completions fish | source
+```
+
+---
+
+## Option 2: Build from Source with Cargo
 
 Requires **Rust 1.85+** (`rustup` stable toolchain):
 
