@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -152,16 +152,80 @@ impl BranchStore {
         Ok(list)
     }
 
+    /// Computes the deterministic list of changes authored inside `name`, compared against the
+    /// branch's fork baseline so unrelated edits or new files on the host do not pollute the diff.
     pub fn diff_branch(&self, name: &str) -> Result<Vec<FileChange>, SnapError> {
         let b = self.load_branch(name)?;
-        Ok(diff_workspace(&self.origin_root, &b.branch_path)?)
+        let mut branch_hashes = BTreeMap::new();
+        collect_file_hashes(&b.branch_path, &b.branch_path, &mut branch_hashes)?;
+
+        let mut changes = Vec::new();
+        for (rel, &base_hash) in &b.baseline_hashes {
+            match branch_hashes.get(rel) {
+                None => changes.push(FileChange {
+                    relative_path: rel.clone(),
+                    kind: ChangeKind::Deleted,
+                }),
+                Some(&b_hash) if b_hash != base_hash => changes.push(FileChange {
+                    relative_path: rel.clone(),
+                    kind: ChangeKind::Modified,
+                }),
+                Some(_) => {}
+            }
+        }
+        for rel in branch_hashes.keys() {
+            if !b.baseline_hashes.contains_key(rel) {
+                changes.push(FileChange {
+                    relative_path: rel.clone(),
+                    kind: ChangeKind::Added,
+                });
+            }
+        }
+        changes.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        Ok(changes)
     }
 
-    /// Generates a Git-style unified diff patch (`--- a/...`, `+++ b/...`) between
-    /// the host workspace and the isolated CoW branch.
+    /// Generates a Git-style unified diff patch (`--- a/...`, `+++ b/...`) for files actually
+    /// added, modified, or deleted by `name` relative to its fork baseline.
     pub fn diff_branch_patch(&self, name: &str) -> Result<String, SnapError> {
         let b = self.load_branch(name)?;
-        Ok(diff_workspace_patch(&self.origin_root, &b.branch_path)?)
+        let changes = self.diff_branch(name)?;
+        let mut patch = String::new();
+        for change in changes {
+            let host_path = self.origin_root.join(&change.relative_path);
+            let branch_path = b.branch_path.join(&change.relative_path);
+            match change.kind {
+                ChangeKind::Added => {
+                    let new_bytes = fs::read(&branch_path)?;
+                    format_file_unified_diff(
+                        &change.relative_path,
+                        None,
+                        Some(&new_bytes),
+                        &mut patch,
+                    );
+                }
+                ChangeKind::Modified => {
+                    let old_bytes = fs::read(&host_path).unwrap_or_default();
+                    let new_bytes = fs::read(&branch_path)?;
+                    format_file_unified_diff(
+                        &change.relative_path,
+                        Some(&old_bytes),
+                        Some(&new_bytes),
+                        &mut patch,
+                    );
+                }
+                ChangeKind::Deleted => {
+                    let old_bytes = fs::read(&host_path).unwrap_or_default();
+                    format_file_unified_diff(
+                        &change.relative_path,
+                        Some(&old_bytes),
+                        None,
+                        &mut patch,
+                    );
+                }
+            }
+        }
+        Ok(patch)
     }
 
     /// Merges changes from `name` back into the host workspace, checking `baseline_hashes`
@@ -301,12 +365,8 @@ pub fn fork_workspace(
         ));
     }
 
-    let mut orig_files = BTreeMap::new();
-    collect_files(&origin_path, &origin_path, &mut orig_files)?;
-    let baseline_hashes = orig_files
-        .iter()
-        .map(|(k, v)| (k.clone(), fnv1a_64(v)))
-        .collect();
+    let mut baseline_hashes = BTreeMap::new();
+    collect_file_hashes(&origin_path, &origin_path, &mut baseline_hashes)?;
 
     if let Some(parent) = branch_path.parent() {
         fs::create_dir_all(parent)?;
@@ -674,6 +734,46 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn hash_file_streaming(path: &Path) -> io::Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Ok(hash)
+}
+
+fn collect_file_hashes(root: &Path, cur: &Path, out: &mut BTreeMap<String, u64>) -> io::Result<()> {
+    for entry in fs::read_dir(cur)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".git" || name == "target" || name == ".hippo-state" {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            collect_file_hashes(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.insert(rel, hash_file_streaming(&path)?);
+        }
+    }
+    Ok(())
+}
+
 fn collect_files(root: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> io::Result<()> {
     for entry in fs::read_dir(cur)? {
         let entry = entry?;
@@ -712,6 +812,12 @@ fn copy_dir_fallback(src: &Path, dst: &Path) -> io::Result<()> {
             copy_dir_fallback(&s, &d)?;
         } else if meta.is_file() {
             fs::copy(&s, &d)?;
+        } else if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let link_target = fs::read_link(&s)?;
+                std::os::unix::fs::symlink(link_target, &d)?;
+            }
         }
     }
     Ok(())
@@ -877,6 +983,41 @@ mod tests {
         assert!(patch.contains("--- a/lib.rs\n+++ b/lib.rs\n"));
         assert!(patch.contains("-line2\n+line2-edited\n"));
         assert!(patch.contains("--- a/remove.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-goodbye\n"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn branch_diff_ignores_unrelated_host_edits_and_new_host_files() {
+        let base = std::env::temp_dir().join(format!("hippo-drift-diff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("shared.txt"), "initial\n").unwrap();
+        fs::write(base.join("branch_only.txt"), "before\n").unwrap();
+
+        let store = BranchStore::new(&base).unwrap();
+        let branch = store.create_branch("drift-check").unwrap();
+
+        // Agent edits branch_only.txt
+        fs::write(branch.branch_path.join("branch_only.txt"), "after\n").unwrap();
+
+        // Meanwhile, host edits shared.txt and creates a brand-new host_notes.txt!
+        fs::write(base.join("shared.txt"), "host-modified-after-fork\n").unwrap();
+        fs::write(base.join("host_notes.txt"), "created-on-host\n").unwrap();
+
+        // Branch diff must ONLY report branch_only.txt — NOT shared.txt or host_notes.txt!
+        let diff = store.diff_branch("drift-check").unwrap();
+        assert_eq!(
+            diff,
+            vec![FileChange {
+                relative_path: "branch_only.txt".into(),
+                kind: ChangeKind::Modified,
+            }]
+        );
+        let patch = store.diff_branch_patch("drift-check").unwrap();
+        assert!(patch.contains("a/branch_only.txt"));
+        assert!(!patch.contains("shared.txt"));
+        assert!(!patch.contains("host_notes.txt"));
 
         let _ = fs::remove_dir_all(&base);
     }

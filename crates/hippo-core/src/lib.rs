@@ -94,6 +94,34 @@ pub struct SecretRule {
     pub keychain_service: String,
 }
 
+/// Matches a normalized hostname against an allowlist pattern supporting exact matches
+/// (`api.example.com`) and strict subdomain wildcards (`*.example.com`, which matches
+/// `api.example.com` and `a.b.example.com` but never bare `example.com` or `notexample.com`).
+pub fn domain_matches_pattern(pattern: &str, host: &str) -> bool {
+    let pat = pattern.trim().trim_end_matches('.');
+    let h = host
+        .split(':')
+        .next()
+        .unwrap_or(host)
+        .trim()
+        .trim_end_matches('.');
+    if pat.is_empty() || h.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        if suffix.is_empty() || !suffix.contains('.') {
+            return false;
+        }
+        let h_lower = h.to_ascii_lowercase();
+        let s_lower = suffix.to_ascii_lowercase();
+        h_lower.len() > s_lower.len() + 1
+            && h_lower.ends_with(&s_lower)
+            && h_lower.as_bytes()[h_lower.len() - s_lower.len() - 1] == b'.'
+    } else {
+        pat.eq_ignore_ascii_case(h)
+    }
+}
+
 impl Hippofile {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, HippoError> {
         let p = path.as_ref();
@@ -242,7 +270,7 @@ impl Hippofile {
                     .network
                     .allow_domains
                     .iter()
-                    .any(|d| d.eq_ignore_ascii_case(&s.inject_host))
+                    .any(|d| domain_matches_pattern(d, &s.inject_host))
             {
                 return Err(HippoError::Validation(format!(
                     "secret {} targets '{}', which is missing from network.allow_domains",
@@ -338,5 +366,18 @@ mod tests {
         assert!(!spec.network.allow_domains.iter().any(|d| d == "pypi.org"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wildcard_domain_matching_respects_dot_boundaries() {
+        assert!(domain_matches_pattern(
+            "api.example.com",
+            "API.Example.Com:443"
+        ));
+        assert!(domain_matches_pattern("*.example.com", "api.example.com"));
+        assert!(domain_matches_pattern("*.example.com", "a.b.example.com"));
+        assert!(!domain_matches_pattern("*.example.com", "example.com"));
+        assert!(!domain_matches_pattern("*.example.com", "notexample.com"));
+        assert!(!domain_matches_pattern("*.com", "evil.com"));
     }
 }

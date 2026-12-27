@@ -1,6 +1,6 @@
 pub mod gateway;
 
-use hippo_core::{EgressDefault, Hippofile};
+use hippo_core::{domain_matches_pattern, EgressDefault, Hippofile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::process::Command;
@@ -165,7 +165,7 @@ impl ZeroTrustBroker {
                 .network
                 .allow_domains
                 .iter()
-                .any(|d| d.eq_ignore_ascii_case(normalized_host)),
+                .any(|d| domain_matches_pattern(d, normalized_host)),
         };
 
         if !domain_allowed {
@@ -346,5 +346,53 @@ mod tests {
             .unwrap();
         assert!(rewritten.contains("x-api-key: sk-live-REAL-HOST-SECRET"));
         assert!(!rewritten.contains("hippo_placeholder_ai_123"));
+    }
+
+    #[test]
+    fn wildcard_allow_domains_permits_subdomains_without_broadening_secret_pinning() {
+        let raw = r#"
+            name = "wildcard-test"
+            guest_os = "linux"
+            engine = "libkrun"
+            vcpus = 2
+            memory_mib = 1024
+            [workspace]
+            host_path = "."
+            guest_mount = "/workspace"
+            mode = "cow"
+            [network]
+            default_policy = "deny"
+            allow_domains = ["*.example.com"]
+            [[secrets]]
+            env_var = "AI_API_KEY"
+            placeholder = "hippo_placeholder_wild_1"
+            inject_host = "api.example.com"
+            header_name = "x-api-key"
+            keychain_service = "hippo.wild"
+        "#;
+        let spec = Hippofile::parse(raw).unwrap();
+        let mut vault = HashMap::new();
+        vault.insert("hippo.wild".into(), "real-wild-secret".into());
+        let mut broker = ZeroTrustBroker::new(spec, vault);
+
+        assert_eq!(
+            broker.evaluate_egress("vm-1", "cdn.example.com", "GET /"),
+            EgressDecision::Allowed {
+                injected_header: None
+            }
+        );
+        assert_eq!(
+            broker.evaluate_egress("vm-1", "cdn.example.com", "hippo_placeholder_wild_1"),
+            EgressDecision::BlockedSecretExfiltrationAttempt {
+                host: "cdn.example.com".into(),
+                env_var: "AI_API_KEY".into(),
+            }
+        );
+        assert_eq!(
+            broker.evaluate_egress("vm-1", "notexample.com", "GET /"),
+            EgressDecision::BlockedDomain {
+                host: "notexample.com".into()
+            }
+        );
     }
 }

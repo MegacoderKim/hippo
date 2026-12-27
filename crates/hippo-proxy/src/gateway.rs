@@ -277,9 +277,11 @@ fn handle_client(
             }
         };
 
-    // Build combined inspection buffer (headers + UTF-8 lossy body) so placeholders cannot be
-    // smuggled out inside POST bodies to unpinned domains either!
+    // Build combined inspection buffer (URL path/query + headers + UTF-8 lossy body) so
+    // placeholders cannot be smuggled out via query strings, headers, or POST bodies!
     let mut inspection = String::new();
+    inspection.push_str(&upstream_path);
+    inspection.push('\n');
     for (k, v) in &req.headers {
         inspection.push_str(k);
         inspection.push_str(": ");
@@ -343,8 +345,9 @@ fn handle_client(
     match forward_via_system_curl(&req.method, &upstream_url, &forward_headers, &req.body) {
         Ok((status_code, content_type, resp_body)) => {
             let elapsed_ms = started.elapsed().as_millis();
+            let reason = http_status_reason(status_code);
             let header = format!(
-                "HTTP/1.1 {status_code} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Hippo-Proxy-Latency-Ms: {elapsed_ms}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Hippo-Proxy-Latency-Ms: {elapsed_ms}\r\nConnection: close\r\n\r\n",
                 resp_body.len()
             );
             stream.write_all(header.as_bytes())?;
@@ -503,12 +506,38 @@ fn split_curl_include_response(raw: &[u8]) -> (u16, String, Vec<u8>) {
             }
         }
         cursor = &cursor[hdr_end + sep_len..];
-        if parsed_code != 100 && parsed_code != 200 || !cursor.starts_with(b"HTTP/") {
+        // Only consume another response header block after 1xx interim responses (e.g. 100 Continue).
+        if !(100..200).contains(&parsed_code) || !cursor.starts_with(b"HTTP/") {
             break;
         }
     }
 
     (status_code, content_type, cursor.to_vec())
+}
+
+fn http_status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Response",
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
@@ -659,6 +688,18 @@ mod tests {
         s2.read_to_string(&mut r2).unwrap();
         assert!(r2.starts_with("HTTP/1.1 403"));
 
+        // 2b. Exfiltration of placeholder via URL query string to wrong allowlisted domain returns 403
+        let mut s2b = TcpStream::connect(gw.listen_addr()).unwrap();
+        write!(
+            s2b,
+            "GET /https/allowed.other.example/leak?token=hippo_placeholder_or_999 HTTP/1.1\r\nHost: {}\r\n\r\n",
+            gw.listen_addr()
+        )
+        .unwrap();
+        let mut r2b = String::new();
+        s2b.read_to_string(&mut r2b).unwrap();
+        assert!(r2b.starts_with("HTTP/1.1 403"));
+
         // 3. Valid call using ONLY placeholder injects real host Bearer token upstream!
         let mut s3 = TcpStream::connect(gw.listen_addr()).unwrap();
         let body = br#"{"model":"test","messages":[{"role":"user","content":"hi"}]}"#;
@@ -678,10 +719,19 @@ mod tests {
 
         upstream_handle.join().unwrap();
         let events = gw.snapshot_audit_events();
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
         assert!(audit_path.exists());
 
         gw.stop();
         let _ = fs::remove_file(&audit_path);
+    }
+
+    #[test]
+    fn split_curl_response_preserves_body_starting_with_http_prefix() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\r\nHTTP/1.1 literal body";
+        let (code, ctype, body) = split_curl_include_response(raw);
+        assert_eq!(code, 404);
+        assert_eq!(ctype, "text/plain");
+        assert_eq!(body, b"HTTP/1.1 literal body");
     }
 }
