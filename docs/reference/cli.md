@@ -188,6 +188,16 @@ hippo secret delete <SERVICE_NAME>
 
 ---
 
+## `hippo proxy`
+
+Starts a standalone `hippo-proxy` HTTP/HTTPS `CONNECT` allowlist tunnel and zero-CA secret-injection gateway for external shells, tools, or VMs.
+
+```bash
+hippo proxy start [-p|--port <PORT>] [-w|--workspace <DIR>] [--hippofile <PATH>]
+```
+
+---
+
 ## `hippo mcp`
 
 Starts the live stdio MCP server or prints the JSON tool definitions.

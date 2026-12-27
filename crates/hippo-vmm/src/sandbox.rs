@@ -110,11 +110,20 @@ pub fn run_in_sandbox(
     cmd.env("TMP", &sandbox_tmp);
     cmd.env("LANG", "en_US.UTF-8");
     cmd.env("TERM", "xterm-256color");
+    let proxy_url = format!("http://127.0.0.1:{}", config.proxy_port);
     cmd.env("HIPPO_SANDBOX", "1");
-    cmd.env(
-        "HIPPO_PROXY_URL",
-        format!("http://127.0.0.1:{}", config.proxy_port),
-    );
+    cmd.env("HIPPO_PROXY_URL", &proxy_url);
+    // Export standard proxy variables so cargo, npm, pip, git, go, and curl automatically
+    // route outbound HTTPS/HTTP traffic through hippo-proxy while NO_PROXY prevents recursion
+    // when calling local /https/<host>/... secret-injection gateway routes.
+    cmd.env("HTTP_PROXY", &proxy_url);
+    cmd.env("HTTPS_PROXY", &proxy_url);
+    cmd.env("http_proxy", &proxy_url);
+    cmd.env("https_proxy", &proxy_url);
+    cmd.env("ALL_PROXY", &proxy_url);
+    cmd.env("all_proxy", &proxy_url);
+    cmd.env("NO_PROXY", "127.0.0.1,localhost");
+    cmd.env("no_proxy", "127.0.0.1,localhost");
     for (k, v) in &config.guest_env {
         cmd.env(k, v);
     }
@@ -486,19 +495,24 @@ mod tests {
             assert!(!res.timed_out);
             assert!(res.stdout.contains("hippo_placeholder_test_key"));
         } else {
-            // Verify placeholder is visible, host secret is wiped, and CoW branch write works
+            // Verify placeholder & proxy env are visible, host secret is wiped, and CoW branch write works
             let res = run_in_sandbox(
                 &cfg,
                 "/bin/sh",
                 &[
                     "-c".into(),
-                    "printf '%s|%s' \"$OPENROUTER_API_KEY\" \"$HIPPO_TEST_HOST_ONLY_SECRET\" && echo ok > inside.txt".into(),
+                    "printf '%s|%s|%s|%s' \"$OPENROUTER_API_KEY\" \"$HIPPO_TEST_HOST_ONLY_SECRET\" \"$HTTPS_PROXY\" \"$NO_PROXY\" && echo ok > inside.txt".into(),
                 ],
             )
             .unwrap();
             assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
             assert!(!res.timed_out);
-            assert_eq!(res.stdout, "hippo_placeholder_test_key|");
+            assert_eq!(
+                res.stdout,
+                format!(
+                    "hippo_placeholder_test_key||http://127.0.0.1:{proxy_port}|127.0.0.1,localhost"
+                )
+            );
             assert!(branch.join("inside.txt").exists());
 
             // On macOS, verify XNU Seatbelt blocks host writes, sibling branch reads, audit reads, and direct internet!

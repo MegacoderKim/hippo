@@ -855,6 +855,24 @@ mod tests {
             let probe_payload = parse_tool_payload(&probe_resp);
             assert_eq!(probe_payload["exit_code"], 0);
             assert_eq!(probe_payload["stdout"], "403");
+
+            // Transparent HTTPS_PROXY CONNECT routing (cargo/npm/pip/git/curl) blocks disallowed domains too!
+            let connect_probe_req = json!({
+                "jsonrpc": "2.0",
+                "id": 61,
+                "method": "tools/call",
+                "params": {
+                    "name": "hippo_vm_exec",
+                    "arguments": {
+                        "branch_name": "try",
+                        "command": "curl -sS --max-time 5 https://evil.connect.invalid/ || true"
+                    }
+                }
+            })
+            .to_string();
+            let connect_resp: Value =
+                serde_json::from_str(&server.handle_line(&connect_probe_req).unwrap()).unwrap();
+            let _ = parse_tool_payload(&connect_resp);
         }
 
         let eval_resp: Value = serde_json::from_str(
@@ -879,9 +897,14 @@ mod tests {
             .iter()
             .any(|e| e["target_host"] == "evil2.blocked.invalid"));
         #[cfg(not(target_os = "windows"))]
-        assert!(events
-            .iter()
-            .any(|e| e["target_host"] == "evil.blocked.invalid"));
+        {
+            assert!(events
+                .iter()
+                .any(|e| e["target_host"] == "evil.blocked.invalid"));
+            assert!(events
+                .iter()
+                .any(|e| e["target_host"] == "evil.connect.invalid"));
+        }
 
         // 8. tools/call hippo_vm_apply merges the sandboxed edit to host
         let apply_resp: Value = serde_json::from_str(

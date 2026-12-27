@@ -38,16 +38,35 @@ sequenceDiagram
 
 ---
 
-## Storing Secrets in the macOS Keychain
+## Native `HTTP_PROXY` / `HTTPS_PROXY` Allowlist Tunneling
 
-Add your real credentials to your macOS login Keychain under the `keychain_service` names declared in `Hippofile.toml`:
+Every sandboxed process launched via `hippo run`, `hippo vm exec`, `hippo agent`, or `hippo_vm_exec` automatically receives:
+
+- `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` pointing at the live `hippo-proxy` loopback listener (`http://127.0.0.1:<port>`)
+- `NO_PROXY=127.0.0.1,localhost` so zero-CA `/https/<host>/...` secret-injection calls never recurse
+- `HIPPO_GATEWAY_<ENV_VAR>` for every configured `[[secrets]]` rule
+
+This lets standard developer tools (`cargo`, `npm`, `pip`, `uv`, `go`, `git`, `curl`) talk natively over TLS to allowlisted domains (such as `crates.io`, `registry.npmjs.org`, `pypi.org`) without installing a guest MITM Root CA, while `hippo-proxy` enforces:
+
+1. **Port-443 restriction** on `CONNECT` tunnels (blocking arbitrary SSH/DB port tunneling)
+2. **Resolved-IP SSRF protection** (blocking loopback, RFC1918 private networks, CGNAT, IPv6 unique-local/link-local, cloud metadata `169.254.169.254`, and IPv4-mapped IPv6 bypasses)
+3. **Full audit logging** of every allowed and blocked tunnel in `.hippo-state/audit.jsonl`
+
+You can also run the proxy standalone for external terminals or tools:
 
 ```bash
-# Store AI provider API key in macOS Keychain
-security add-generic-password -a "$USER" -s "hippo.ai.api_key" -w "sk-live-..." -U
+hippo proxy start --port 8080
+```
 
-# Store Git Personal Access Token in macOS Keychain
-security add-generic-password -a "$USER" -s "hippo.git.token" -w "pat-live-..." -U
+---
+
+## Storing Secrets in the macOS Keychain
+
+Add your real credentials to your macOS login Keychain via `hippo secret set` (reads from `stdin` to avoid shell history leakage):
+
+```bash
+hippo secret set hippo.ai.api_key
+hippo secret status
 ```
 
 On headless Linux CI runners (or for temporary local testing), `hippo-proxy` also supports host-only environment overrides named `HIPPO_HOST_SECRET_<ENV_VAR>` (for example, `HIPPO_HOST_SECRET_AI_API_KEY`).
