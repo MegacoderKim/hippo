@@ -10,8 +10,11 @@ use hippo_mcp::McpServer;
 use hippo_proxy::gateway::{read_audit_jsonl, GatewayConfig, RunningGateway};
 use hippo_proxy::ZeroTrustBroker;
 use hippo_snap::BranchStore;
+use hippo_vmm::guest_bridge::LocalGuestBridge;
+use hippo_vmm::libkrun_runner::{enter_libkrun_microvm, LibkrunLaunchSpec};
 use hippo_vmm::registry::VmRegistry;
 use hippo_vmm::sandbox::{run_in_sandbox, SandboxExecConfig};
+use hippo_vmm::VmState;
 use std::fs;
 use std::path::PathBuf;
 
@@ -183,6 +186,12 @@ enum Commands {
         #[command(subcommand)]
         action: McpCommands,
     },
+    /// Internal child-process helper invoked to enter a configured libkrun micro-VM
+    #[command(name = "__libkrun-enter", hide = true)]
+    InternalLibkrunEnter {
+        #[arg(long)]
+        config_json: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -196,6 +205,22 @@ enum VmCommands {
         workspace: PathBuf,
         #[arg(long, default_value = "Hippofile.toml")]
         hippofile: PathBuf,
+    },
+    /// Execute a command inside a running tracked VM's isolated CoW branch
+    Exec {
+        /// Tracked VM ID from `hippo ps` / `hippo vm boot`
+        vm_id: String,
+        /// Optional wall-clock execution timeout in seconds
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Route execution through the framed hippo-guestd Unix/TCP RPC bridge
+        #[arg(long)]
+        via_guestd: bool,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+        /// Command and arguments to execute
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
     },
     /// Mark a tracked VM instance as stopped
     Stop {
@@ -493,6 +518,119 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     vm.instance.spec.engine,
                     vm.branch_name.as_deref().unwrap_or("-")
                 );
+            }
+            VmCommands::Exec {
+                vm_id,
+                timeout,
+                via_guestd,
+                workspace,
+                command,
+            } => {
+                let reg = VmRegistry::new(&workspace)?;
+                let vm = reg
+                    .get(&vm_id)?
+                    .ok_or_else(|| format!("unknown VM '{vm_id}' (run `hippo ps` to list VMs)"))?;
+                if vm.instance.state != VmState::Running {
+                    return Err(format!(
+                        "VM '{}' is not running (state: {:?})",
+                        vm_id, vm.instance.state
+                    )
+                    .into());
+                }
+
+                let branch_name = vm
+                    .branch_name
+                    .clone()
+                    .unwrap_or_else(|| vm.instance.id.clone());
+                let store = BranchStore::new(&workspace)?;
+                let wb = match store.load_branch(&branch_name) {
+                    Ok(b) => b,
+                    Err(_) => store.create_branch(&branch_name)?,
+                };
+                let state_dir = fs::canonicalize(&workspace)?.join(".hippo-state");
+                let runtime_dir = state_dir.join("sandbox-runtime").join(&wb.branch_name);
+
+                if via_guestd {
+                    let mut bridge = LocalGuestBridge::start(&wb.branch_path, &runtime_dir)?;
+                    let resp = bridge.call(&hippo_guestd::GuestRequest::Exec {
+                        program: command[0].clone(),
+                        args: command[1..].to_vec(),
+                        cwd: None,
+                        timeout_secs: timeout,
+                    })?;
+                    bridge.stop();
+                    match resp {
+                        hippo_guestd::GuestResponse::ExecResult {
+                            exit_code,
+                            stdout,
+                            stderr,
+                            timed_out,
+                        } => {
+                            print!("{stdout}");
+                            eprint!("{stderr}");
+                            let changes = store.diff_branch(&wb.branch_name)?;
+                            eprintln!(
+                                "\n[hippo][vm={}] Exit={} | TimedOut={} | Transport=hippo-guestd | Branch='{}' ({} file changes)",
+                                vm_id, exit_code, timed_out, wb.branch_name, changes.len()
+                            );
+                            if exit_code != 0 {
+                                std::process::exit(exit_code);
+                            }
+                        }
+                        hippo_guestd::GuestResponse::Error { message } => {
+                            return Err(format!("hippo-guestd error: {message}").into());
+                        }
+                        other => {
+                            return Err(format!("unexpected guestd response: {other:?}").into());
+                        }
+                    }
+                } else {
+                    let spec = vm.instance.spec.clone();
+                    let secret_rules = spec.secrets.clone();
+                    let broker = ZeroTrustBroker::from_system_vault(spec);
+                    let mut gateway = RunningGateway::start(
+                        broker,
+                        GatewayConfig {
+                            vm_id: vm_id.clone(),
+                            audit_jsonl_path: Some(state_dir.join("audit.jsonl")),
+                            allow_loopback_http_upstream: false,
+                        },
+                    )?;
+                    let mut guest_env = gateway.guest_safe_env();
+                    for rule in &secret_rules {
+                        guest_env.push((
+                            format!("HIPPO_GATEWAY_{}", rule.env_var),
+                            gateway.https_gateway_url(&rule.inject_host, ""),
+                        ));
+                    }
+                    let cfg = SandboxExecConfig {
+                        branch_dir: wb.branch_path.clone(),
+                        runtime_dir,
+                        proxy_port: gateway.listen_addr().port(),
+                        guest_env,
+                        timeout_secs: timeout,
+                    };
+                    let res = run_in_sandbox(&cfg, &command[0], &command[1..])?;
+                    print!("{}", res.stdout);
+                    eprint!("{}", res.stderr);
+                    let audit = gateway.snapshot_audit_events();
+                    gateway.stop();
+                    let changes = store.diff_branch(&wb.branch_name)?;
+                    eprintln!(
+                        "\n[hippo][vm={}] Exit={} | TimedOut={} | Sandbox={} (kernel={}) | Branch='{}' ({} file changes) | ProxyEvents={}",
+                        vm_id,
+                        res.exit_code,
+                        res.timed_out,
+                        res.sandbox_backend,
+                        res.kernel_enforced,
+                        wb.branch_name,
+                        changes.len(),
+                        audit.len()
+                    );
+                    if res.exit_code != 0 {
+                        std::process::exit(res.exit_code);
+                    }
+                }
             }
             VmCommands::Stop { vm_id, workspace } => {
                 let reg = VmRegistry::new(&workspace)?;
@@ -824,6 +962,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&tools)?);
             }
         },
+        Commands::InternalLibkrunEnter { config_json } => {
+            let raw = fs::read_to_string(&config_json)?;
+            let launch: LibkrunLaunchSpec = serde_json::from_str(&raw)?;
+            enter_libkrun_microvm(launch)?;
+        }
     }
     Ok(())
 }

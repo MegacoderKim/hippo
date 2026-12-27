@@ -122,6 +122,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "clap",
  "hippo-core",
+ "hippo-guestd",
  "hippo-mcp",
  "hippo-proxy",
  "hippo-snap",
