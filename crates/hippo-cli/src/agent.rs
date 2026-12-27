@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
 
+#[derive(Clone)]
 pub struct AgentRunOptions {
     pub workspace: PathBuf,
     pub hippofile: PathBuf,
@@ -20,15 +21,23 @@ pub struct AgentRunOptions {
     pub key_env: String,
     pub keychain_service: String,
     pub max_steps: usize,
+    /// Optional shell verification command (e.g. `cargo test`) run inside the branch after completion.
+    pub verify_command: Option<String>,
     /// Used strictly by local unit tests to hit a loopback mock chat-completions server.
     pub loopback_test_authority: Option<String>,
 }
 
+#[derive(Debug, Clone)]
 pub struct AgentRunSummary {
     pub branch_name: String,
     pub final_answer: String,
     pub steps_taken: usize,
     pub proxy_requests: usize,
+    pub changed_files: usize,
+    pub verify_passed: Option<bool>,
+    pub verify_exit_code: Option<i32>,
+    pub verify_output: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Ensures `spec` allowlists `api_host` and defines a zero-trust placeholder rule for `key_env`
@@ -238,6 +247,36 @@ pub fn run_coding_agent(
         }
     }
 
+    let (verify_passed, verify_exit_code, verify_output) =
+        if let Some(ref verify_cmd) = opts.verify_command {
+            let (prog, prog_args) = if cfg!(target_os = "windows") {
+                ("cmd.exe", vec!["/C".to_string(), verify_cmd.clone()])
+            } else {
+                ("/bin/sh", vec!["-c".to_string(), verify_cmd.clone()])
+            };
+            match run_in_sandbox(&sandbox_cfg, prog, &prog_args) {
+                Ok(res) => {
+                    let combined = format!("{}{}", res.stdout, res.stderr);
+                    (
+                        Some(res.exit_code == 0 && !res.timed_out),
+                        Some(res.exit_code),
+                        Some(truncate_str(&combined, 4_000)),
+                    )
+                }
+                Err(e) => (
+                    Some(false),
+                    Some(-1),
+                    Some(format!("verification error: {e}")),
+                ),
+            }
+        } else {
+            (None, None, None)
+        };
+
+    let changed_files = store
+        .diff_branch(&branch.branch_name)
+        .map(|d| d.len())
+        .unwrap_or(0);
     let proxy_requests = gateway.snapshot_audit_events().len();
     gateway.stop();
 
@@ -246,7 +285,91 @@ pub fn run_coding_agent(
         final_answer,
         steps_taken,
         proxy_requests,
+        changed_files,
+        verify_passed,
+        verify_exit_code,
+        verify_output,
+        error: None,
     })
+}
+
+/// Runs `count` isolated sandboxed coding agents concurrently across parallel Copy-on-Write
+/// branches (`<branch>-1` .. `<branch>-<count>`), optionally running `verify_command` in each
+/// branch and returning results ranked with verified passing branches first.
+pub fn run_parallel_coding_agents(
+    opts: &AgentRunOptions,
+    count: usize,
+) -> Result<Vec<AgentRunSummary>, Box<dyn std::error::Error>> {
+    if count == 0 || count > 16 {
+        return Err(format!("parallel agent count must be in 1..=16 (got {count})").into());
+    }
+    if count == 1 {
+        return Ok(vec![run_coding_agent(opts)?]);
+    }
+
+    // Pre-create CoW branches sequentially on the parent thread before fanning out.
+    let store = BranchStore::new(&opts.workspace)?;
+    let mut branch_names = Vec::with_capacity(count);
+    for i in 1..=count {
+        let name = format!("{}-{i}", opts.branch_name);
+        if store.load_branch(&name).is_err() {
+            store.create_branch(&name)?;
+        }
+        branch_names.push(name);
+    }
+
+    let mut handles = Vec::with_capacity(count);
+    for name in branch_names {
+        let mut branch_opts = opts.clone();
+        branch_opts.branch_name = name.clone();
+        handles.push(std::thread::spawn(move || {
+            match run_coding_agent(&branch_opts) {
+                Ok(summary) => summary,
+                Err(err) => AgentRunSummary {
+                    branch_name: name,
+                    final_answer: String::new(),
+                    steps_taken: 0,
+                    proxy_requests: 0,
+                    changed_files: 0,
+                    verify_passed: branch_opts.verify_command.as_ref().map(|_| false),
+                    verify_exit_code: None,
+                    verify_output: None,
+                    error: Some(err.to_string()),
+                },
+            }
+        }));
+    }
+
+    let mut results = Vec::with_capacity(count);
+    for h in handles {
+        match h.join() {
+            Ok(summary) => results.push(summary),
+            Err(_) => {
+                return Err("parallel agent worker thread panicked".into());
+            }
+        }
+    }
+
+    // Rank: verified PASS first, then non-error runs, then fewer steps, then branch name.
+    results.sort_by(|a, b| {
+        let rank = |s: &AgentRunSummary| -> u8 {
+            if s.error.is_some() {
+                3
+            } else if s.verify_passed == Some(true) {
+                0
+            } else if s.verify_passed.is_none() {
+                1
+            } else {
+                2
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.steps_taken.cmp(&b.steps_taken))
+            .then_with(|| a.branch_name.cmp(&b.branch_name))
+    });
+
+    Ok(results)
 }
 
 fn execute_sandboxed_tool(name: &str, args: &Value, cfg: &SandboxExecConfig) -> String {
@@ -564,6 +687,11 @@ mod tests {
             key_env: "TEST_OR_KEY".into(),
             keychain_service: "hippo.test.or".into(),
             max_steps: 4,
+            verify_command: Some(if cfg!(target_os = "windows") {
+                "type created_by_agent.txt".into()
+            } else {
+                "grep -q 'sandboxed!' created_by_agent.txt".into()
+            }),
             loopback_test_authority: Some(mock_addr.to_string()),
         })
         .unwrap();
@@ -571,6 +699,8 @@ mod tests {
         srv_thread.join().unwrap();
         assert_eq!(summary.steps_taken, 2);
         assert_eq!(summary.proxy_requests, 2);
+        assert_eq!(summary.changed_files, 1);
+        assert_eq!(summary.verify_passed, Some(true));
         assert!(summary.final_answer.contains("created_by_agent.txt"));
 
         // Host workspace MUST still be untouched until hippo apply!
@@ -585,6 +715,141 @@ mod tests {
         assert_eq!(
             fs::read_to_string(tmp.join("created_by_agent.txt")).unwrap(),
             "sandboxed!\n"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parallel_agent_racing_ranks_verified_passing_branch_first() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let tmp = std::env::temp_dir().join(format!("hippo-race-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("result.txt"), "todo\n").unwrap();
+
+        let mock_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_srv.local_addr().unwrap();
+        let first_turn_counter = Arc::new(AtomicUsize::new(0));
+        let counter_bg = Arc::clone(&first_turn_counter);
+
+        // Handle 4 total HTTP calls (2 branches x 2 turns each) concurrently.
+        let srv_thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let (mut sock, _) = mock_srv.accept().unwrap();
+                let cnt = Arc::clone(&counter_bg);
+                workers.push(thread::spawn(move || {
+                    let mut reader = BufReader::new(&sock);
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line == "\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut req_body = vec![0u8; content_len];
+                    if content_len > 0 {
+                        reader.read_exact(&mut req_body).unwrap();
+                    }
+                    let body_json: Value = serde_json::from_slice(&req_body).unwrap();
+                    let messages = body_json["messages"].as_array().unwrap();
+                    let is_second_turn = messages.iter().any(|m| m["role"] == "tool");
+
+                    let reply = if !is_second_turn {
+                        let slot = cnt.fetch_add(1, Ordering::SeqCst);
+                        let content_val = if slot == 0 { "PASS\n" } else { "FAIL\n" };
+                        let args_str = serde_json::to_string(&json!({
+                            "path": "result.txt",
+                            "content": content_val
+                        }))
+                        .unwrap();
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": format!("call_{slot}"),
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": args_str
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Updated result.txt."
+                                }
+                            }]
+                        })
+                    };
+                    let bytes = serde_json::to_vec(&reply).unwrap();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).unwrap();
+                    sock.write_all(&bytes).unwrap();
+                    let _ = sock.flush();
+                    let _ = sock.shutdown(std::net::Shutdown::Write);
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        });
+
+        std::env::set_var("HIPPO_HOST_SECRET_TEST_RACE_KEY", "sk-race-REAL-KEY");
+
+        let verify_cmd = if cfg!(target_os = "windows") {
+            "findstr /C:PASS result.txt".to_string()
+        } else {
+            "grep -q '^PASS$' result.txt".to_string()
+        };
+
+        let results = run_parallel_coding_agents(
+            &AgentRunOptions {
+                workspace: tmp.clone(),
+                hippofile: tmp.join("Hippofile.toml"),
+                branch_name: "race".into(),
+                prompt: "Write PASS to result.txt".into(),
+                model: "test/model".into(),
+                api_host: "127.0.0.1".into(),
+                api_path: "/api/v1/chat/completions".into(),
+                key_env: "TEST_RACE_KEY".into(),
+                keychain_service: "hippo.test.race".into(),
+                max_steps: 4,
+                verify_command: Some(verify_cmd),
+                loopback_test_authority: Some(mock_addr.to_string()),
+            },
+            2,
+        )
+        .unwrap();
+
+        srv_thread.join().unwrap();
+        assert_eq!(results.len(), 2);
+        // Ranked #1 MUST be the branch whose verification passed!
+        assert_eq!(results[0].verify_passed, Some(true));
+        assert_eq!(results[1].verify_passed, Some(false));
+        // Host workspace remains untouched
+        assert_eq!(
+            fs::read_to_string(tmp.join("result.txt")).unwrap(),
+            "todo\n"
         );
 
         let _ = fs::remove_dir_all(&tmp);

@@ -1,6 +1,8 @@
 mod agent;
 
-use agent::{ensure_provider_policy, run_coding_agent, AgentRunOptions};
+use agent::{
+    ensure_provider_policy, run_coding_agent, run_parallel_coding_agents, AgentRunOptions,
+};
 use clap::{Parser, Subcommand};
 use hippo_core::Hippofile;
 use hippo_mcp::McpServer;
@@ -102,9 +104,15 @@ enum Commands {
         /// Model identifier on the OpenAI/OpenRouter-compatible provider
         #[arg(short, long, default_value = "openrouter/auto")]
         model: String,
-        /// CoW branch name to create or reuse
+        /// CoW branch name to create or reuse (or prefix when --count > 1)
         #[arg(short, long, default_value = "agent-task")]
         branch: String,
+        /// Number of parallel isolated CoW agent attempts to race (1..=16)
+        #[arg(short = 'n', long, default_value_t = 1)]
+        count: usize,
+        /// Optional verification command (e.g. 'cargo test') run inside each branch after completion
+        #[arg(long)]
+        verify: Option<String>,
         /// Upstream HTTPS API hostname
         #[arg(long, default_value = "openrouter.ai")]
         api_host: String,
@@ -400,6 +408,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             prompt,
             model,
             branch,
+            count,
+            verify,
             api_host,
             api_path,
             key_env,
@@ -408,7 +418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             workspace,
             hippofile,
         } => {
-            let summary = run_coding_agent(&AgentRunOptions {
+            let opts = AgentRunOptions {
                 workspace: workspace.clone(),
                 hippofile,
                 branch_name: branch.clone(),
@@ -419,30 +429,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 key_env,
                 keychain_service,
                 max_steps,
+                verify_command: verify,
                 loopback_test_authority: None,
-            })?;
+            };
 
-            println!("\n=== Agent Response ===\n{}", summary.final_answer);
-
-            let store = BranchStore::new(&workspace)?;
-            let changes = store.diff_branch(&summary.branch_name)?;
-            println!(
-                "\n=== CoW Branch '{}' Diff ({} files, {} proxy calls, {} steps) ===",
-                summary.branch_name,
-                changes.len(),
-                summary.proxy_requests,
-                summary.steps_taken
-            );
-            if changes.is_empty() {
-                println!("  (no workspace files modified)");
-            } else {
-                for c in changes {
-                    println!("  {:?}\t{}", c.kind, c.relative_path);
+            if count <= 1 {
+                let summary = run_coding_agent(&opts)?;
+                println!("\n=== Agent Response ===\n{}", summary.final_answer);
+                if let Some(passed) = summary.verify_passed {
+                    let status = if passed { "PASS" } else { "FAIL" };
+                    println!(
+                        "\n=== Verification: {status} (exit {:?}) ===",
+                        summary.verify_exit_code
+                    );
+                    if let Some(ref out) = summary.verify_output {
+                        if !out.trim().is_empty() {
+                            println!("{}", out.trim());
+                        }
+                    }
                 }
+
+                let store = BranchStore::new(&workspace)?;
+                let changes = store.diff_branch(&summary.branch_name)?;
                 println!(
-                    "\nHost workspace is untouched. Run `hippo apply {}` to merge or `hippo discard {}` to drop.",
-                    summary.branch_name, summary.branch_name
+                    "\n=== CoW Branch '{}' Diff ({} files, {} proxy calls, {} steps) ===",
+                    summary.branch_name,
+                    changes.len(),
+                    summary.proxy_requests,
+                    summary.steps_taken
                 );
+                if changes.is_empty() {
+                    println!("  (no workspace files modified)");
+                } else {
+                    for c in changes {
+                        println!("  {:?}\t{}", c.kind, c.relative_path);
+                    }
+                    println!(
+                        "\nHost workspace is untouched. Run `hippo diff {} --patch` to inspect, `hippo apply {}` to merge, or `hippo discard {}` to drop.",
+                        summary.branch_name, summary.branch_name, summary.branch_name
+                    );
+                }
+            } else {
+                let results = run_parallel_coding_agents(&opts, count)?;
+                println!(
+                    "\n=== Parallel Agent Race Results ({} branches) ===",
+                    results.len()
+                );
+                println!(
+                    "{:<22} {:<8} {:<6} {:<8} {:<7}",
+                    "BRANCH", "STATUS", "STEPS", "CHANGES", "PROXY"
+                );
+                for r in &results {
+                    let status = if r.error.is_some() {
+                        "ERROR"
+                    } else if r.verify_passed == Some(true) {
+                        "PASS"
+                    } else if r.verify_passed == Some(false) {
+                        "FAIL"
+                    } else {
+                        "DONE"
+                    };
+                    println!(
+                        "{:<22} {:<8} {:<6} {:<8} {:<7}",
+                        r.branch_name, status, r.steps_taken, r.changed_files, r.proxy_requests
+                    );
+                    if let Some(ref err) = r.error {
+                        eprintln!("  [{}] error: {err}", r.branch_name);
+                    }
+                }
+                if let Some(top) = results.first() {
+                    println!(
+                        "\nTop ranked branch: '{}'. Inspect with `hippo diff {} --patch` or merge with `hippo apply {}`.",
+                        top.branch_name, top.branch_name, top.branch_name
+                    );
+                }
             }
         }
         Commands::Audit { workspace } => {
