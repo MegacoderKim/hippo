@@ -320,17 +320,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             timeout,
             command,
         } => {
-            let base_spec = if hippofile.exists() {
+            let spec = if hippofile.exists() {
                 Hippofile::from_file(&hippofile)?
             } else {
-                Hippofile::synthesize_for_project(&workspace)
+                ensure_provider_policy(
+                    Hippofile::synthesize_for_project(&workspace),
+                    "openrouter.ai",
+                    "OPENROUTER_API_KEY",
+                    "hippo.openrouter.api_key",
+                )
             };
-            let spec = ensure_provider_policy(
-                base_spec,
-                "openrouter.ai",
-                "OPENROUTER_API_KEY",
-                "hippo.openrouter.api_key",
-            );
             let secret_rules = spec.secrets.clone();
             let broker = ZeroTrustBroker::from_system_vault(spec);
             let guest_env = broker.guest_safe_env();
