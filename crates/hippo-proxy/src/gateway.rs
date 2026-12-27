@@ -1,7 +1,7 @@
 use crate::{AuditEvent, EgressDecision, ZeroTrustBroker};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +27,15 @@ pub struct RunningGateway {
 
 impl RunningGateway {
     pub fn start(broker: ZeroTrustBroker, config: GatewayConfig) -> io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        Self::start_on_addr("127.0.0.1:0", broker, config)
+    }
+
+    pub fn start_on_addr(
+        bind_addr: &str,
+        broker: ZeroTrustBroker,
+        config: GatewayConfig,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let listen_addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -176,6 +184,8 @@ struct ParsedHttpRequest {
     path: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// Any pipelined bytes already buffered past the HTTP header block (preserved for CONNECT tunnels).
+    leftover: Vec<u8>,
 }
 
 fn parse_http_request(stream: &TcpStream) -> io::Result<ParsedHttpRequest> {
@@ -222,12 +232,14 @@ fn parse_http_request(stream: &TcpStream) -> io::Result<ParsedHttpRequest> {
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
+    let leftover = reader.buffer().to_vec();
 
     Ok(ParsedHttpRequest {
         method,
         path,
         headers,
         body,
+        leftover,
     })
 }
 
@@ -239,29 +251,10 @@ fn handle_client(
     let req = parse_http_request(&stream)?;
     let started = Instant::now();
 
-    // Reject raw HTTPS CONNECT tunnels for unauthorized domains; guide allowed domains to gateway URLs
-    // so host-side secret injection works without installing guest MITM Root CAs.
+    // Standard HTTPS_PROXY CONNECT tunneling for allowlisted domains (port 443 only + SSRF IP guard)
+    // so cargo, npm, pip, git, and curl work natively inside sandboxes without a MITM Root CA.
     if req.method.eq_ignore_ascii_case("CONNECT") {
-        let host_only = req.path.split(':').next().unwrap_or(&req.path);
-        let decision = {
-            let mut guard = broker
-                .lock()
-                .map_err(|_| io::Error::other("broker mutex poisoned"))?;
-            let dec = guard.evaluate_egress(&config.vm_id, host_only, "");
-            if let (Some(audit_path), Some(last)) =
-                (&config.audit_jsonl_path, guard.audit_events().last())
-            {
-                let _ = append_audit_jsonl(audit_path, last);
-            }
-            dec
-        };
-        let msg = match decision {
-            EgressDecision::BlockedDomain { host } => format!(
-                r#"{{"error":"hippo-proxy blocked CONNECT to disallowed domain '{host}'"}}"#
-            ),
-            _ => r#"{"error":"hippo-proxy requires HTTP gateway routing (/https/<host>/...) for zero-CA secret injection"}"#.to_string(),
-        };
-        return write_json_response(&mut stream, 403, "Forbidden", msg.as_bytes());
+        return handle_connect_tunnel(stream, &req, broker, config);
     }
 
     if req.path == "/healthz" {
@@ -329,7 +322,13 @@ fn handle_client(
 
     for (k, v) in &req.headers {
         let kl = k.to_ascii_lowercase();
-        if kl == "host" || kl == "connection" || kl == "content-length" || kl == "accept-encoding" {
+        if kl == "host"
+            || kl == "connection"
+            || kl == "proxy-connection"
+            || kl == "proxy-authorization"
+            || kl == "content-length"
+            || kl == "accept-encoding"
+        {
             continue;
         }
         if injected_key_lower.as_deref() == Some(kl.as_str()) {
@@ -353,7 +352,7 @@ fn handle_client(
             stream.write_all(header.as_bytes())?;
             stream.write_all(&resp_body)?;
             stream.flush()?;
-            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.shutdown(Shutdown::Write);
             Ok(())
         }
         Err(e) => {
@@ -366,19 +365,218 @@ fn handle_client(
     }
 }
 
+fn handle_connect_tunnel(
+    mut client: TcpStream,
+    req: &ParsedHttpRequest,
+    broker: Arc<Mutex<ZeroTrustBroker>>,
+    config: &GatewayConfig,
+) -> io::Result<()> {
+    let (host, port) = match parse_connect_authority(&req.path) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let payload = serde_json::json!({ "error": msg }).to_string();
+            return write_json_response(&mut client, 400, "Bad Request", payload.as_bytes());
+        }
+    };
+
+    // Restrict CONNECT tunnels to HTTPS port 443 (except loopback tests when explicitly enabled)
+    let is_loopback_host = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
+    if port != 443 && !(config.allow_loopback_http_upstream && is_loopback_host) {
+        let payload = serde_json::json!({
+            "error": format!("hippo-proxy: CONNECT tunnel port {port} is blocked (only port 443 is permitted)")
+        })
+        .to_string();
+        return write_json_response(&mut client, 403, "Forbidden", payload.as_bytes());
+    }
+
+    // Inspect CONNECT headers so placeholder tokens cannot leak in Proxy-Authorization or custom headers
+    let mut header_material = String::new();
+    for (k, v) in &req.headers {
+        header_material.push_str(k);
+        header_material.push_str(": ");
+        header_material.push_str(v);
+        header_material.push('\n');
+    }
+
+    let decision = {
+        let mut guard = broker
+            .lock()
+            .map_err(|_| io::Error::other("broker mutex poisoned"))?;
+        let dec = guard.evaluate_egress(&config.vm_id, &host, &header_material);
+        if let (Some(audit_path), Some(last)) =
+            (&config.audit_jsonl_path, guard.audit_events().last())
+        {
+            let _ = append_audit_jsonl(audit_path, last);
+        }
+        dec
+    };
+
+    match decision {
+        EgressDecision::BlockedDomain { host } => {
+            let body = serde_json::json!({
+                "error": format!("hippo-proxy: CONNECT to disallowed domain '{host}' blocked by network.allow_domains")
+            })
+            .to_string();
+            return write_json_response(&mut client, 403, "Forbidden", body.as_bytes());
+        }
+        EgressDecision::BlockedSecretExfiltrationAttempt { host, env_var } => {
+            let body = serde_json::json!({
+                "error": format!("hippo-proxy: blocked CONNECT header exfiltration of '{env_var}' to '{host}'")
+            })
+            .to_string();
+            return write_json_response(&mut client, 403, "Forbidden", body.as_bytes());
+        }
+        EgressDecision::Allowed { .. } => {}
+    }
+
+    let allow_loopback = config.allow_loopback_http_upstream && is_loopback_host;
+    let resolved_addr = match resolve_safe_connect_addr(&host, port, allow_loopback) {
+        Ok(addr) => addr,
+        Err(msg) => {
+            let body = serde_json::json!({ "error": msg }).to_string();
+            return write_json_response(&mut client, 403, "Forbidden", body.as_bytes());
+        }
+    };
+
+    let mut upstream = match TcpStream::connect_timeout(&resolved_addr, Duration::from_secs(15)) {
+        Ok(s) => s,
+        Err(e) => {
+            let body = serde_json::json!({
+                "error": format!("hippo-proxy: failed to connect upstream '{host}:{port}': {e}")
+            })
+            .to_string();
+            return write_json_response(&mut client, 502, "Bad Gateway", body.as_bytes());
+        }
+    };
+
+    // Disable read timeout for long-lived TLS tunnels (e.g. git clone / cargo fetch)
+    let _ = client.set_read_timeout(None);
+    let _ = upstream.set_read_timeout(None);
+
+    client.write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: hippo-proxy\r\n\r\n")?;
+    client.flush()?;
+
+    if !req.leftover.is_empty() {
+        upstream.write_all(&req.leftover)?;
+        upstream.flush()?;
+    }
+
+    let mut client_read = client.try_clone()?;
+    let mut upstream_write = upstream.try_clone()?;
+    let c2u = thread::spawn(move || {
+        let _ = io::copy(&mut client_read, &mut upstream_write);
+        let _ = upstream_write.shutdown(Shutdown::Write);
+    });
+
+    let _ = io::copy(&mut upstream, &mut client);
+    let _ = client.shutdown(Shutdown::Write);
+    let _ = c2u.join();
+    Ok(())
+}
+
+fn parse_connect_authority(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains(' ') {
+        return Err("invalid CONNECT authority".into());
+    }
+    let (host, port_str) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| "CONNECT authority must include ':port'".to_string())?;
+    let host_clean = host.trim_start_matches('[').trim_end_matches(']');
+    if host_clean.is_empty()
+        || !host_clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':')
+    {
+        return Err("invalid CONNECT hostname".into());
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| "invalid CONNECT port".to_string())?;
+    if port == 0 {
+        return Err("CONNECT port must be non-zero".into());
+    }
+    Ok((host_clean.to_string(), port))
+}
+
+/// Checks whether an IP address is loopback, private RFC1918, CGNAT, link-local / cloud metadata,
+/// multicast, unspecified, or IPv4-mapped to any of those ranges.
+pub fn is_forbidden_ssrf_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ssrf_ipv4(v4, allow_loopback),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ssrf_ipv4(mapped, allow_loopback);
+            }
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_unique_local || is_link_local
+        }
+    }
+}
+
+fn is_forbidden_ssrf_ipv4(v4: std::net::Ipv4Addr, allow_loopback: bool) -> bool {
+    if v4.is_loopback() {
+        return !allow_loopback;
+    }
+    let oct = v4.octets();
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+    v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
+}
+
+fn resolve_safe_connect_addr(
+    host: &str,
+    port: u16,
+    allow_loopback: bool,
+) -> Result<SocketAddr, String> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve '{host}:{port}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no DNS records resolved for '{host}'"));
+    }
+    for addr in &addrs {
+        if is_forbidden_ssrf_ip(addr.ip(), allow_loopback) {
+            return Err(format!(
+                "hippo-proxy blocked SSRF target '{}' resolving to private/link-local IP {}",
+                host,
+                addr.ip()
+            ));
+        }
+    }
+    Ok(addrs[0])
+}
+
 fn parse_gateway_route(
     raw_path: &str,
     allow_loopback_http: bool,
 ) -> Result<(&'static str, String, String), String> {
-    let (scheme, rest) = if let Some(r) = raw_path.strip_prefix("/https/") {
-        ("https", r)
+    let (scheme, rest, is_standard_http_proxy) = if let Some(r) = raw_path.strip_prefix("/https/") {
+        ("https", r, false)
     } else if let Some(r) = raw_path.strip_prefix("/http/") {
         if !allow_loopback_http {
             return Err("plain /http/ gateway route is disabled outside local tests".into());
         }
-        ("http", r)
+        ("http", r, false)
+    } else if let Some(r) = raw_path.strip_prefix("http://") {
+        ("http", r, true)
+    } else if let Some(r) = raw_path.strip_prefix("https://") {
+        ("https", r, true)
     } else {
-        return Err("expected gateway route '/https/<target_host>/<path>' (or '/healthz')".into());
+        return Err(
+            "expected gateway route '/https/<target_host>/<path>', standard proxy URL 'http(s)://<host>/<path>', or '/healthz'"
+                .into(),
+        );
     };
 
     let (authority, tail) = match rest.find('/') {
@@ -392,8 +590,15 @@ fn parse_gateway_route(
     {
         return Err("invalid target host in gateway route".into());
     }
-    if scheme == "http" && !authority.starts_with("127.0.0.1:") {
+    if scheme == "http" && !is_standard_http_proxy && !authority.starts_with("127.0.0.1:") {
         return Err("test /http/ route only permits 127.0.0.1:<port>".into());
+    }
+    if is_standard_http_proxy {
+        let host_only = authority.split(':').next().unwrap_or(authority);
+        let is_loopback = host_only == "127.0.0.1" || host_only.eq_ignore_ascii_case("localhost");
+        if is_loopback && !allow_loopback_http {
+            return Err("loopback forward-proxy targets are blocked by SSRF policy".into());
+        }
     }
     Ok((scheme, authority.to_string(), tail.to_string()))
 }
@@ -733,5 +938,225 @@ mod tests {
         assert_eq!(code, 404);
         assert_eq!(ctype, "text/plain");
         assert_eq!(body, b"HTTP/1.1 literal body");
+    }
+
+    #[test]
+    fn ssrf_ip_guard_blocks_private_metadata_loopback_and_ipv4_mapped_ipv6() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            false
+        ));
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+            false
+        ));
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            false
+        ));
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            false
+        ));
+        assert!(is_forbidden_ssrf_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), false));
+        assert!(!is_forbidden_ssrf_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), true));
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V6("::ffff:169.254.169.254".parse::<Ipv6Addr>().unwrap()),
+            false
+        ));
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap()),
+            false
+        ));
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V6("fc00::1".parse::<Ipv6Addr>().unwrap()),
+            false
+        ));
+        assert!(!is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            false
+        ));
+    }
+
+    #[test]
+    fn connect_tunnel_relays_allowlisted_traffic_and_blocks_disallowed_or_non_443_ports() {
+        // Mock echo server representing an allowlisted upstream TLS endpoint
+        let echo_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_addr = echo_srv.local_addr().unwrap();
+        let echo_thread = thread::spawn(move || {
+            let (mut sock, _) = echo_srv.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).unwrap();
+            sock.write_all(b"ECHO:").unwrap();
+            sock.write_all(&buf[..n]).unwrap();
+            let _ = sock.flush();
+            let _ = sock.shutdown(Shutdown::Write);
+        });
+
+        let raw_spec = r#"
+            name = "connect-test"
+            guest_os = "linux"
+            engine = "libkrun"
+            vcpus = 2
+            memory_mib = 512
+            [workspace]
+            host_path = "."
+            guest_mount = "/workspace"
+            mode = "cow"
+            [network]
+            default_policy = "deny"
+            allow_domains = ["127.0.0.1", "crates.io"]
+            [[secrets]]
+            env_var = "AI_API_KEY"
+            placeholder = "hippo_placeholder_conn_1"
+            inject_host = "127.0.0.1"
+            header_name = "Authorization"
+            header_prefix = "Bearer "
+            keychain_service = "hippo.conn"
+        "#;
+        let spec = Hippofile::parse(raw_spec).unwrap();
+        let mut gw = RunningGateway::start(
+            ZeroTrustBroker::new(spec, HashMap::new()),
+            GatewayConfig {
+                vm_id: "tunnel-vm".into(),
+                audit_jsonl_path: None,
+                allow_loopback_http_upstream: true,
+            },
+        )
+        .unwrap();
+
+        // 1. Disallowed domain CONNECT returns 403
+        let mut s_bad = TcpStream::connect(gw.listen_addr()).unwrap();
+        write!(
+            s_bad,
+            "CONNECT evil.example.invalid:443 HTTP/1.1\r\nHost: evil.example.invalid:443\r\n\r\n"
+        )
+        .unwrap();
+        let mut r_bad = String::new();
+        s_bad.read_to_string(&mut r_bad).unwrap();
+        assert!(r_bad.starts_with("HTTP/1.1 403"));
+
+        // 2. Non-443 port on allowlisted remote domain returns 403 (blocks SSH/DB tunneling)
+        let mut s_ssh = TcpStream::connect(gw.listen_addr()).unwrap();
+        write!(
+            s_ssh,
+            "CONNECT crates.io:22 HTTP/1.1\r\nHost: crates.io:22\r\n\r\n"
+        )
+        .unwrap();
+        let mut r_ssh = String::new();
+        s_ssh.read_to_string(&mut r_ssh).unwrap();
+        assert!(r_ssh.starts_with("HTTP/1.1 403"));
+
+        // 3. Placeholder exfiltration inside CONNECT header to wrong allowlisted domain returns 403
+        let mut s_exfil = TcpStream::connect(gw.listen_addr()).unwrap();
+        write!(
+            s_exfil,
+            "CONNECT crates.io:443 HTTP/1.1\r\nHost: crates.io:443\r\nProxy-Authorization: hippo_placeholder_conn_1\r\n\r\n"
+        )
+        .unwrap();
+        let mut r_exfil = String::new();
+        s_exfil.read_to_string(&mut r_exfil).unwrap();
+        assert!(r_exfil.starts_with("HTTP/1.1 403"));
+
+        // 4. Allowlisted CONNECT tunnel establishes 200 and relays raw TCP bytes bidirectionally
+        let mut s_ok = TcpStream::connect(gw.listen_addr()).unwrap();
+        write!(
+            s_ok,
+            "CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n"
+        )
+        .unwrap();
+        s_ok.flush().unwrap();
+
+        let mut hdr_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !hdr_buf.ends_with(b"\r\n\r\n") {
+            s_ok.read_exact(&mut byte).unwrap();
+            hdr_buf.push(byte[0]);
+        }
+        let hdr_str = String::from_utf8_lossy(&hdr_buf);
+        assert!(
+            hdr_str.starts_with("HTTP/1.1 200 Connection Established"),
+            "unexpected CONNECT response: {hdr_str}"
+        );
+
+        s_ok.write_all(b"hello-tunnel").unwrap();
+        s_ok.flush().unwrap();
+        let _ = s_ok.shutdown(Shutdown::Write);
+
+        let mut echoed = String::new();
+        s_ok.read_to_string(&mut echoed).unwrap();
+        assert_eq!(echoed, "ECHO:hello-tunnel");
+
+        echo_thread.join().unwrap();
+        gw.stop();
+    }
+
+    #[test]
+    fn absolute_form_http_proxy_request_forwards_and_injects_secret() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_handle = thread::spawn(move || {
+            let (mut sock, _) = upstream.accept().unwrap();
+            let req = parse_http_request(&sock).unwrap();
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let reply = serde_json::json!({ "path": req.path, "auth": auth }).to_string();
+            write_json_response(&mut sock, 200, "OK", reply.as_bytes()).unwrap();
+        });
+
+        let raw_spec = r#"
+            name = "http-fwd-test"
+            guest_os = "linux"
+            engine = "libkrun"
+            vcpus = 2
+            memory_mib = 512
+            [workspace]
+            host_path = "."
+            guest_mount = "/workspace"
+            mode = "cow"
+            [network]
+            default_policy = "deny"
+            allow_domains = ["127.0.0.1"]
+            [[secrets]]
+            env_var = "AI_API_KEY"
+            placeholder = "hippo_placeholder_fwd_1"
+            inject_host = "127.0.0.1"
+            header_name = "Authorization"
+            header_prefix = "Bearer "
+            keychain_service = "hippo.fwd"
+        "#;
+        let spec = Hippofile::parse(raw_spec).unwrap();
+        let mut vault = HashMap::new();
+        vault.insert("hippo.fwd".into(), "sk-real-fwd-secret".into());
+        let mut gw = RunningGateway::start(
+            ZeroTrustBroker::new(spec, vault),
+            GatewayConfig {
+                vm_id: "fwd-vm".into(),
+                audit_jsonl_path: None,
+                allow_loopback_http_upstream: true,
+            },
+        )
+        .unwrap();
+
+        let mut s = TcpStream::connect(gw.listen_addr()).unwrap();
+        write!(
+            s,
+            "GET http://{upstream_addr}/v1/models HTTP/1.1\r\nHost: {upstream_addr}\r\nAuthorization: Bearer hippo_placeholder_fwd_1\r\nProxy-Connection: keep-alive\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+        assert!(resp.contains("Bearer sk-real-fwd-secret"));
+        assert!(resp.contains("/v1/models"));
+
+        upstream_handle.join().unwrap();
+        gw.stop();
     }
 }
