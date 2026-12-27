@@ -2,7 +2,7 @@
 
 All notable changes to Hippo are documented in this file.
 
-## [Unreleased]
+## [0.1.0-alpha.2] - 2026-12-27
 
 ### Added
 - **MCP Server Execution & Workspace Parity (`hippo-mcp`):**
