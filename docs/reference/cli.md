@@ -220,6 +220,9 @@ Starts the live stdio MCP server or prints the JSON tool definitions.
 # Run JSON-RPC 2.0 MCP server over stdin/stdout
 hippo mcp serve [-w|--workspace <DIR>] [--hippofile <PATH>]
 
+# Run multi-client MCP daemon over a Unix domain socket (macOS / Linux)
+hippo mcp serve --unix /tmp/hippo-mcp.sock [-w|--workspace <DIR>] [--hippofile <PATH>]
+
 # Dump MCP tool schemas as formatted JSON
 hippo mcp tools
 ```

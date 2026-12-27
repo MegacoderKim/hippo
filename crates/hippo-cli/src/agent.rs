@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ProviderPreset {
@@ -102,6 +102,10 @@ pub struct AgentRunSummary {
     pub steps_taken: usize,
     pub proxy_requests: usize,
     pub changed_files: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub elapsed_ms: u128,
     pub verify_passed: Option<bool>,
     pub verify_exit_code: Option<i32>,
     pub verify_output: Option<String>,
@@ -234,11 +238,16 @@ pub fn run_coding_agent(
         }),
     ];
 
+    let run_started = Instant::now();
     let mut final_answer = String::new();
     let mut steps_taken = 0;
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut total_tokens = 0u64;
 
     for step in 1..=opts.max_steps {
         steps_taken = step;
+        let step_started = Instant::now();
         let payload = json!({
             "model": opts.model,
             "messages": messages,
@@ -261,6 +270,24 @@ pub fn run_coding_agent(
             &payload,
             opts.loopback_test_authority.is_some(),
         )?;
+
+        if let Some(usage) = resp_json.get("usage") {
+            let p = usage
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let c = usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let t = usage
+                .get("total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(p + c);
+            prompt_tokens += p;
+            completion_tokens += c;
+            total_tokens += t;
+        }
 
         if let Some(err_obj) = resp_json.get("error") {
             return Err(format!("Upstream model API error: {err_obj}").into());
@@ -287,6 +314,11 @@ pub fn run_coding_agent(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            println!(
+                "[hippo][{}][step {step}] completed in {}ms (tokens={total_tokens})",
+                branch.branch_name,
+                step_started.elapsed().as_millis()
+            );
             break;
         }
 
@@ -308,7 +340,11 @@ pub fn run_coding_agent(
                 .unwrap_or("{}");
             let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
 
-            println!("[hippo][step {step}] tool call -> {fn_name}({raw_args})");
+            println!(
+                "[hippo][{}][step {step}] ({}ms) tool -> {fn_name}({raw_args})",
+                branch.branch_name,
+                step_started.elapsed().as_millis()
+            );
             let tool_output = execute_sandboxed_tool(fn_name, &parsed_args, &sandbox_cfg);
 
             messages.push(json!({
@@ -358,6 +394,10 @@ pub fn run_coding_agent(
         steps_taken,
         proxy_requests,
         changed_files,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        elapsed_ms: run_started.elapsed().as_millis(),
         verify_passed,
         verify_exit_code,
         verify_output,
@@ -403,6 +443,10 @@ pub fn run_parallel_coding_agents(
                     steps_taken: 0,
                     proxy_requests: 0,
                     changed_files: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    elapsed_ms: 0,
                     verify_passed: branch_opts.verify_command.as_ref().map(|_| false),
                     verify_exit_code: None,
                     verify_output: None,
@@ -928,6 +972,7 @@ mod tests {
 
                 let reply = if turn == 0 {
                     json!({
+                        "usage": { "prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150 },
                         "choices": [{
                             "message": {
                                 "role": "assistant",
@@ -945,6 +990,7 @@ mod tests {
                     })
                 } else {
                     json!({
+                        "usage": { "prompt_tokens": 180, "completion_tokens": 20, "total_tokens": 200 },
                         "choices": [{
                             "message": {
                                 "role": "assistant",
@@ -993,6 +1039,9 @@ mod tests {
         assert_eq!(summary.steps_taken, 2);
         assert_eq!(summary.proxy_requests, 2);
         assert_eq!(summary.changed_files, 1);
+        assert_eq!(summary.prompt_tokens, 300);
+        assert_eq!(summary.completion_tokens, 50);
+        assert_eq!(summary.total_tokens, 350);
         assert_eq!(summary.verify_passed, Some(true));
         assert!(summary.final_answer.contains("created_by_agent.txt"));
 

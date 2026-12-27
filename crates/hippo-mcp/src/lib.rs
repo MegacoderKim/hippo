@@ -252,6 +252,28 @@ impl McpServer {
         Ok(())
     }
 
+    /// Runs a multi-client newline-delimited JSON-RPC 2.0 MCP server on a Unix domain socket,
+    /// allowing multiple IDE and CLI agents to share a single workspace gateway and state store.
+    #[cfg(unix)]
+    pub fn serve_unix(self, socket_path: &Path) -> io::Result<()> {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        if socket_path.exists() {
+            let _ = fs::remove_file(socket_path);
+        }
+        if let Some(parent) = socket_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let listener = UnixListener::bind(socket_path)?;
+        let shared = Arc::new(Mutex::new(self));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        serve_unix_listener(shared, listener, shutdown)
+    }
+
     /// Processes a single JSON-RPC 2.0 line; returns `None` for JSON-RPC notifications (no `id`).
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
         let req: JsonRpcRequest = match serde_json::from_str(line) {
@@ -660,6 +682,63 @@ impl McpServer {
     }
 }
 
+#[cfg(unix)]
+pub fn serve_unix_listener(
+    server: std::sync::Arc<std::sync::Mutex<McpServer>>,
+    listener: std::os::unix::net::UnixListener,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
+    use std::io::BufReader;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    listener.set_nonblocking(true)?;
+    while !shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_nonblocking(false);
+                let srv = std::sync::Arc::clone(&server);
+                std::thread::spawn(move || {
+                    let Ok(mut writer) = stream.try_clone() else {
+                        return;
+                    };
+                    let reader = BufReader::new(stream);
+                    for line in reader.lines() {
+                        let Ok(line) = line else {
+                            break;
+                        };
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let resp_opt = {
+                            let Ok(mut guard) = srv.lock() else {
+                                break;
+                            };
+                            guard.handle_line(trimmed)
+                        };
+                        if let Some(resp) = resp_opt {
+                            if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() {
@@ -918,6 +997,51 @@ mod tests {
             .unwrap()
             .starts_with("v2-from-mcp-exec"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_unix_socket_daemon_serves_multiple_jsonrpc_clients() {
+        use std::io::BufReader;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let tmp = std::env::temp_dir().join(format!("hippo-mcp-unix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let sock_path = PathBuf::from(format!("/tmp/hippo-mcp-test-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+
+        let spec = Hippofile::synthesize_for_project(&tmp);
+        let server = Arc::new(Mutex::new(McpServer::new(&tmp, spec)));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            serve_unix_listener(server, listener, shutdown_bg).unwrap();
+        });
+
+        for client_id in 1..=2 {
+            let mut stream = UnixStream::connect(&sock_path).unwrap();
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{client_id},"method":"tools/call","params":{{"name":"hippo_vm_status","arguments":{{}}}}}}"#
+            );
+            writeln!(stream, "{req}").unwrap();
+            stream.flush().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut resp_line = String::new();
+            reader.read_line(&mut resp_line).unwrap();
+            let resp: Value = serde_json::from_str(&resp_line).unwrap();
+            let payload = parse_tool_payload(&resp);
+            assert!(payload["host"]["sandbox_backend"].is_string());
+        }
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&sock_path);
+        handle.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
