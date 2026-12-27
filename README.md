@@ -28,7 +28,7 @@ Hippo delivers a **sub-second, low-overhead native developer experience** for ha
 
 1. **Sub-200ms Copy-on-Write VM Branching (`hippo fork -n 4`)** — Uses native macOS APFS `clonefile(2)` and Linux `FICLONE` `ioctl` reflinks + baseline content hashes so parallel agents can race across isolated OS branches, preview diffs (`hippo diff`), and merge safely with **3-way host-drift conflict checks** (`hippo apply`).
 2. **Zero-Trust Host Credential Broker (`hippo-proxy`)** — Raw API keys and cloud tokens live strictly in the host system keychain / vault memory and never enter guest RAM. Guests receive dummy placeholder tokens (`hippo_placeholder_*`), and `hippo-proxy` injects real credentials at the outbound HTTP/TLS boundary only for allowlisted domains.
-3. **Native Model Context Protocol Server (`hippo mcp serve`)** — Built-in JSON-RPC 2.0 stdio MCP server exposing `hippo_vm_boot`, `hippo_vm_fork`, `hippo_vm_exec`, `hippo_vm_branches`, `hippo_vm_diff`, `hippo_vm_apply`, `hippo_vm_discard`, `hippo_proxy_evaluate`, and `hippo_proxy_audit`.
+3. **Native Model Context Protocol Server (`hippo mcp serve`)** — Built-in JSON-RPC 2.0 stdio MCP server exposing `hippo_vm_boot`, `hippo_vm_status`, `hippo_vm_fork`, `hippo_vm_exec`, `hippo_vm_read_file`, `hippo_vm_write_file`, `hippo_vm_branches`, `hippo_vm_diff` (with unified `--patch`), `hippo_vm_apply`, `hippo_vm_discard`, `hippo_proxy_evaluate`, and `hippo_proxy_audit`.
 4. **Portable Multi-OS Rust Core** — `#![forbid(unsafe_code)]` enforced by compiler lints and CI across all safe workspace crates, isolating OS FFI inside the thin, manually audited `hippo-vmm-sys` crate (`libkrun` + `Virtualization.framework` on macOS; `KVM` on Linux; `WHPX` / `OpenVMM` on Windows).
 
 See [https://megacoderkim.github.io/hippo/architecture/overview/](https://megacoderkim.github.io/hippo/architecture/overview/) ([docs/architecture/overview.md](./docs/architecture/overview.md)) for the full multi-OS design.
@@ -43,8 +43,8 @@ See [https://megacoderkim.github.io/hippo/architecture/overview/](https://megaco
 | `crates/hippo-snap` | Apache-2.0 | No (`forbid`) | Persistent CoW `BranchStore`, N-way branching, diffing, and 3-way conflict-safe merge |
 | `crates/hippo-proxy` | Apache-2.0 | No (`forbid`) | Domain egress allowlist, host keychain vault loader, HTTP header secret injection & audit |
 | `crates/hippo-mcp` | Apache-2.0 | No (`forbid`) | Live JSON-RPC 2.0 stdio MCP server and tool dispatcher |
-| `crates/hippo-guestd` | Apache-2.0 | No (`forbid`) | Lightweight guest agent protocol over `virtio-vsock` (PTY exec, a11y tree, frame capture) |
-| `crates/hippo-cli` | Apache-2.0 | No (`forbid`) | `hippo` CLI (`init`, `doctor`, `validate`, `fork`, `branches`, `diff`, `apply`, `discard`, `mcp`) |
+| `crates/hippo-guestd` | Apache-2.0 | No (`forbid`) | Framed RPC guest daemon & binary (`virtio-vsock` / Unix / TCP transport: `Ping`, `Exec`, `ReadFile`, `WriteFile`) |
+| `crates/hippo-cli` | Apache-2.0 | No (`forbid`) | `hippo` CLI (`init`, `doctor`, `validate`, `ps`, `vm`, `fork`, `branches`, `diff`, `apply`, `discard`, `prune`, `run`, `agent`, `audit`, `secret`, `mcp`) |
 | `ee/` | Commercial ([ee/LICENSE](./ee/LICENSE)) | No (`forbid`) | Enterprise MDM control plane, SAML/OIDC SSO, SIEM audit streaming, Team OCI registry & Pro UI |
 
 ## Quickstart
@@ -59,12 +59,15 @@ cargo run -p hippo-cli -- doctor
 # Auto-synthesize a least-privilege Hippofile.toml for any repository
 cargo run -p hippo-cli -- init --dir /path/to/your/repo
 
-# Fork 4 parallel Copy-on-Write agent workspace branches, inspect diffs, and apply or discard
+# Fork 4 parallel Copy-on-Write agent workspace branches, inspect unified diffs, and apply or prune
 cargo run -p hippo-cli -- fork attempt -n 4
-cargo run -p hippo-cli -- branches
-cargo run -p hippo-cli -- diff attempt-1
-cargo run -p hippo-cli -- apply attempt-1
-cargo run -p hippo-cli -- discard attempt-2
+cargo run -p hippo-cli -- ps
+cargo run -p hippo-cli -- diff attempt-1 --patch
+cargo run -p hippo-cli -- apply attempt-1 --discard
+cargo run -p hippo-cli -- prune
+
+# Or race parallel sandboxed coding agents with automated verification
+cargo run -p hippo-cli -- agent "Fix the failing unit test" --provider openrouter -n 3 --verify "cargo test"
 ```
 
 ## Connecting AI Agents via MCP

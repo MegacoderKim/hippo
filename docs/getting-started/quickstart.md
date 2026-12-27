@@ -47,10 +47,11 @@ refactor-3	cow=true	changes=0	/path/to/your/project/.hippo-state/worktrees/refac
 
 ## 3. Inspect Diffs & Merge with 3-Way Conflict Protection
 
-Suppose an agent running in `refactor-1` modifies `src/lib.rs` and adds `src/new_module.rs`. Preview its exact changes without touching your host tree:
+Suppose an agent running in `refactor-1` modifies `src/lib.rs` and adds `src/new_module.rs`. Preview its file list or full unified patch without touching your host tree:
 
 ```bash
 hippo diff refactor-1
+hippo diff refactor-1 --patch
 ```
 
 ```text
@@ -58,10 +59,10 @@ Added   	src/new_module.rs
 Modified	src/lib.rs
 ```
 
-Apply the winning branch back to your host workspace:
+Apply the winning branch back to your host workspace (and optionally discard it in one step with `--discard`):
 
 ```bash
-hippo apply refactor-1
+hippo apply refactor-1 --discard
 ```
 
 If you (or another merged branch) edited `src/lib.rs` on the host *after* `refactor-2` was forked, attempting `hippo apply refactor-2` automatically blocks clobbering:
@@ -70,16 +71,24 @@ If you (or another merged branch) edited `src/lib.rs` on the host *after* `refac
 Error: host workspace conflict on ["src/lib.rs"]: host files changed after fork (pass --force to overwrite)
 ```
 
-Clean up unused branches when finished:
+Clean up remaining unchanged branches (or `--all`) and stopped VM records with `hippo prune`:
 
 ```bash
-hippo discard refactor-1
-hippo discard refactor-2
-hippo discard refactor-3
+hippo prune --all
 ```
 
 ---
 
-## 4. Connect Your Agent Orchestrator via MCP
+## 4. Race Parallel Sandboxed Coding Agents
+
+You can also run Hippo's built-in coding agent across parallel CoW branches with an automated sandboxed `--verify` command (`openrouter`, `openai`, `gemini`, or local `ollama`):
+
+```bash
+hippo agent "Add unit tests for parser edge cases" --provider openrouter -n 3 --verify "cargo test"
+```
+
+---
+
+## 5. Connect Your Agent Orchestrator via MCP
 
 Register `hippo mcp serve` in any Model Context Protocol client—see [MCP Server & Coding Agents](../guides/mcp-integration.md) for configuration snippets.
