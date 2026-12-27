@@ -183,8 +183,10 @@ name = "hippo-vmm"
 version = "0.1.0-alpha.1"
 dependencies = [
  "hippo-core",
+ "hippo-guestd",
  "hippo-vmm-sys",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
