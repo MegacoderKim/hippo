@@ -80,10 +80,11 @@ hippo diff <BRANCH> [-p|--patch] [-w|--workspace <DIR>]
 Atomically applies changes from `<BRANCH>` back to the host workspace after verifying no modified/deleted files drifted on the host since the branch was forked.
 
 ```bash
-hippo apply <BRANCH> [--force] [-w|--workspace <DIR>]
+hippo apply <BRANCH> [--force] [-d|--discard] [-w|--workspace <DIR>]
 ```
 
 - `--force`: Apply even if concurrent host edits are detected.
+- `-d, --discard`: Automatically discard `<BRANCH>` after a successful apply.
 
 ---
 
@@ -93,6 +94,38 @@ Deletes a tracked branch's worktree under `.hippo-state/worktrees/<BRANCH>` and 
 
 ```bash
 hippo discard <BRANCH> [-w|--workspace <DIR>]
+```
+
+---
+
+## `hippo prune`
+
+Cleans up unchanged CoW branches (or all tracked branches with `--all`) and removes stopped VM records from `.hippo-state/vms.json`.
+
+```bash
+hippo prune [--all] [-w|--workspace <DIR>]
+```
+
+---
+
+## `hippo ps`
+
+Displays a unified overview of tracked VMs (`.hippo-state/vms.json`) and active Copy-on-Write branches.
+
+```bash
+hippo ps [-w|--workspace <DIR>]
+```
+
+---
+
+## `hippo vm`
+
+Manages persisted VM instances (enforcing the 2-macOS-guest host kernel limit across CLI runs).
+
+```bash
+hippo vm boot [-b|--branch <NAME>] [-w|--workspace <DIR>] [--hippofile <PATH>]
+hippo vm stop <VM_ID> [-w|--workspace <DIR>]
+hippo vm prune [-w|--workspace <DIR>]
 ```
 
 ---
@@ -131,17 +164,24 @@ hippo agent "<PROMPT>" \
 Prints the append-only outbound network and secret-injection audit trail recorded in `.hippo-state/audit.jsonl`.
 
 ```bash
-hippo audit [-w|--workspace <DIR>]
+hippo audit [-w|--workspace <DIR>] [-n|--tail <N>] [--blocked-only] [--json]
 ```
 
 ---
 
 ## `hippo secret`
 
-Stores a secret safely inside the host macOS login Keychain reading from `stdin` (avoiding shell history and `.env` files).
+Manages host vault/keychain secrets without exposing raw values to guests or shell history.
 
 ```bash
+# Store a secret in macOS login Keychain via stdin
 hippo secret set <SERVICE_NAME>
+
+# Check which Hippofile.toml secrets are READY vs MISSING (redacted)
+hippo secret status [-w|--workspace <DIR>] [--hippofile <PATH>]
+
+# Delete a secret from macOS login Keychain
+hippo secret delete <SERVICE_NAME>
 ```
 
 ---

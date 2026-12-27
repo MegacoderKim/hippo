@@ -331,6 +331,25 @@ impl BranchStore {
         }
         Ok(())
     }
+
+    /// Discards tracked branches with zero pending changes (or all tracked branches when
+    /// `include_dirty == true`), returning the names of pruned branches.
+    pub fn prune_branches(&self, include_dirty: bool) -> Result<Vec<String>, SnapError> {
+        let branches = self.list_branches()?;
+        let mut pruned = Vec::new();
+        for b in branches {
+            let should_prune = if include_dirty {
+                true
+            } else {
+                self.diff_branch(&b.branch_name)?.is_empty()
+            };
+            if should_prune {
+                self.discard_branch(&b.branch_name)?;
+                pruned.push(b.branch_name);
+            }
+        }
+        Ok(pruned)
+    }
 }
 
 pub fn validate_branch_name(name: &str) -> Result<(), SnapError> {
@@ -1018,6 +1037,29 @@ mod tests {
         assert!(patch.contains("a/branch_only.txt"));
         assert!(!patch.contains("shared.txt"));
         assert!(!patch.contains("host_notes.txt"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_branches_keeps_dirty_branches_unless_include_dirty_is_true() {
+        let base = std::env::temp_dir().join(format!("hippo-prune-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "hello\n").unwrap();
+
+        let store = BranchStore::new(&base).unwrap();
+        let _clean = store.create_branch("clean-b").unwrap();
+        let dirty = store.create_branch("dirty-b").unwrap();
+        fs::write(dirty.branch_path.join("a.txt"), "changed\n").unwrap();
+
+        let pruned_clean = store.prune_branches(false).unwrap();
+        assert_eq!(pruned_clean, vec!["clean-b".to_string()]);
+        assert_eq!(store.list_branches().unwrap().len(), 1);
+
+        let pruned_all = store.prune_branches(true).unwrap();
+        assert_eq!(pruned_all, vec!["dirty-b".to_string()]);
+        assert!(store.list_branches().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }
