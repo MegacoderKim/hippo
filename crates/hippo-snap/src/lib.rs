@@ -157,6 +157,13 @@ impl BranchStore {
         Ok(diff_workspace(&self.origin_root, &b.branch_path)?)
     }
 
+    /// Generates a Git-style unified diff patch (`--- a/...`, `+++ b/...`) between
+    /// the host workspace and the isolated CoW branch.
+    pub fn diff_branch_patch(&self, name: &str) -> Result<String, SnapError> {
+        let b = self.load_branch(name)?;
+        Ok(diff_workspace_patch(&self.origin_root, &b.branch_path)?)
+    }
+
     /// Merges changes from `name` back into the host workspace, checking `baseline_hashes`
     /// first to prevent clobbering concurrent edits on the host unless `force == true`.
     pub fn apply_branch(&self, name: &str, force: bool) -> Result<ApplyReport, SnapError> {
@@ -361,6 +368,303 @@ pub fn diff_workspace(origin: &Path, branch: &Path) -> io::Result<Vec<FileChange
     Ok(changes)
 }
 
+/// Computes a deterministic Git-style unified diff patch between `origin` and `branch`.
+/// Binary files are summarized with `Binary files ... differ` instead of emitting raw bytes.
+pub fn diff_workspace_patch(origin: &Path, branch: &Path) -> io::Result<String> {
+    let mut orig_files = BTreeMap::new();
+    let mut branch_files = BTreeMap::new();
+    collect_files(origin, origin, &mut orig_files)?;
+    collect_files(branch, branch, &mut branch_files)?;
+
+    let mut all_paths: Vec<String> = orig_files
+        .keys()
+        .chain(branch_files.keys())
+        .cloned()
+        .collect();
+    all_paths.sort();
+    all_paths.dedup();
+
+    let mut patch = String::new();
+    for rel in all_paths {
+        let old_opt = orig_files.get(&rel).map(Vec::as_slice);
+        let new_opt = branch_files.get(&rel).map(Vec::as_slice);
+        if old_opt == new_opt {
+            continue;
+        }
+        format_file_unified_diff(&rel, old_opt, new_opt, &mut patch);
+    }
+
+    Ok(patch)
+}
+
+fn is_probably_binary(bytes: &[u8]) -> bool {
+    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+fn split_text_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
+fn split_lines_preserve_trailing(text: &str) -> (Vec<&str>, bool) {
+    if text.is_empty() {
+        return (Vec::new(), true);
+    }
+    let has_trailing_nl = text.ends_with('\n');
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let lines = split_text_lines(trimmed);
+    (lines, has_trailing_nl)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditOp<'a> {
+    Context(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+fn compute_line_ops<'a>(old_lines: &[&'a str], new_lines: &[&'a str]) -> Vec<EditOp<'a>> {
+    // Strip common prefix and suffix first to keep DP tiny on typical edits.
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0;
+    while suffix + prefix < old_lines.len()
+        && suffix + prefix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+
+    let mut ops = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for &line in &old_lines[..prefix] {
+        ops.push(EditOp::Context(line));
+    }
+
+    const MAX_DP_CELLS: usize = 4_000_000;
+    let m = old_mid.len();
+    let n = new_mid.len();
+
+    if m == 0 {
+        for &line in new_mid {
+            ops.push(EditOp::Insert(line));
+        }
+    } else if n == 0 {
+        for &line in old_mid {
+            ops.push(EditOp::Delete(line));
+        }
+    } else if m.saturating_mul(n) > MAX_DP_CELLS {
+        // Guard against quadratic memory blowup on massive files.
+        for &line in old_mid {
+            ops.push(EditOp::Delete(line));
+        }
+        for &line in new_mid {
+            ops.push(EditOp::Insert(line));
+        }
+    } else {
+        // Bottom-up LCS table over the trimmed differing middle region.
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * cols + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                ops.push(EditOp::Context(old_mid[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(EditOp::Delete(old_mid[i]));
+                i += 1;
+            } else {
+                ops.push(EditOp::Insert(new_mid[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(EditOp::Delete(old_mid[i]));
+            i += 1;
+        }
+        while j < n {
+            ops.push(EditOp::Insert(new_mid[j]));
+            j += 1;
+        }
+    }
+
+    for &line in &old_lines[old_lines.len() - suffix..] {
+        ops.push(EditOp::Context(line));
+    }
+
+    ops
+}
+
+fn format_file_unified_diff(
+    rel: &str,
+    old_bytes: Option<&[u8]>,
+    new_bytes: Option<&[u8]>,
+    out: &mut String,
+) {
+    let old_label = if old_bytes.is_some() {
+        format!("a/{rel}")
+    } else {
+        "/dev/null".to_string()
+    };
+    let new_label = if new_bytes.is_some() {
+        format!("b/{rel}")
+    } else {
+        "/dev/null".to_string()
+    };
+
+    out.push_str(&format!("diff --git a/{rel} b/{rel}\n"));
+
+    if old_bytes.is_some_and(is_probably_binary) || new_bytes.is_some_and(is_probably_binary) {
+        out.push_str(&format!(
+            "Binary files {old_label} and {new_label} differ\n"
+        ));
+        return;
+    }
+
+    let old_str = old_bytes
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("");
+    let new_str = new_bytes
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("");
+
+    let (old_lines, old_has_nl) = split_lines_preserve_trailing(old_str);
+    let (new_lines, new_has_nl) = split_lines_preserve_trailing(new_str);
+
+    out.push_str(&format!("--- {old_label}\n"));
+    out.push_str(&format!("+++ {new_label}\n"));
+
+    let ops = compute_line_ops(&old_lines, &new_lines);
+    let change_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, EditOp::Context(_))).then_some(idx))
+        .collect();
+
+    if change_indices.is_empty() {
+        if old_has_nl != new_has_nl {
+            // Only trailing newline differed
+            if !old_lines.is_empty() {
+                let last_idx = old_lines.len();
+                out.push_str(&format!("@@ -{last_idx},1 +{last_idx},1 @@\n"));
+                out.push_str(&format!("-{}\n", old_lines[last_idx - 1]));
+                if !old_has_nl {
+                    out.push_str("\\ No newline at end of file\n");
+                }
+                out.push_str(&format!("+{}\n", new_lines[last_idx - 1]));
+                if !new_has_nl {
+                    out.push_str("\\ No newline at end of file\n");
+                }
+            }
+        }
+        return;
+    }
+
+    // Precompute 1-based old/new line numbers before each op
+    let mut old_pos = Vec::with_capacity(ops.len() + 1);
+    let mut new_pos = Vec::with_capacity(ops.len() + 1);
+    let (mut o_line, mut n_line) = (1usize, 1usize);
+    for op in &ops {
+        old_pos.push(o_line);
+        new_pos.push(n_line);
+        match op {
+            EditOp::Context(_) => {
+                o_line += 1;
+                n_line += 1;
+            }
+            EditOp::Delete(_) => {
+                o_line += 1;
+            }
+            EditOp::Insert(_) => {
+                n_line += 1;
+            }
+        }
+    }
+    old_pos.push(o_line);
+    new_pos.push(n_line);
+
+    const CONTEXT: usize = 3;
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for idx in change_indices {
+        let start = idx.saturating_sub(CONTEXT);
+        let end = (idx + CONTEXT + 1).min(ops.len());
+        if let Some(last) = hunks.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        hunks.push((start, end));
+    }
+
+    for (h_start, h_end) in hunks {
+        let old_count = old_pos[h_end] - old_pos[h_start];
+        let new_count = new_pos[h_end] - new_pos[h_start];
+        let old_start = if old_count == 0 {
+            old_pos[h_start].saturating_sub(1)
+        } else {
+            old_pos[h_start]
+        };
+        let new_start = if new_count == 0 {
+            new_pos[h_start].saturating_sub(1)
+        } else {
+            new_pos[h_start]
+        };
+
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+
+        for (i, op) in ops.iter().enumerate().take(h_end).skip(h_start) {
+            match op {
+                EditOp::Context(line) => {
+                    out.push(' ');
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                EditOp::Delete(line) => {
+                    out.push('-');
+                    out.push_str(line);
+                    out.push('\n');
+                    if !old_has_nl && old_pos[i] == old_lines.len() {
+                        out.push_str("\\ No newline at end of file\n");
+                    }
+                }
+                EditOp::Insert(line) => {
+                    out.push('+');
+                    out.push_str(line);
+                    out.push('\n');
+                    if !new_has_nl && new_pos[i] == new_lines.len() {
+                        out.push_str("\\ No newline at end of file\n");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -537,6 +841,42 @@ mod tests {
         store.discard_branch("agent-1").unwrap();
         store.discard_branch("agent-2").unwrap();
         assert!(store.list_branches().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unified_patch_diff_renders_added_modified_deleted_and_binary_files() {
+        let base = std::env::temp_dir().join(format!("hippo-patch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("lib.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+        fs::write(base.join("remove.txt"), "goodbye\n").unwrap();
+        fs::write(base.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+
+        let store = BranchStore::new(&base).unwrap();
+        let branch = store.create_branch("patch-try").unwrap();
+
+        fs::write(
+            branch.branch_path.join("lib.rs"),
+            "line1\nline2-edited\nline3\nline4\n",
+        )
+        .unwrap();
+        fs::write(
+            branch.branch_path.join("added.rs"),
+            "pub const N: u8 = 7;\n",
+        )
+        .unwrap();
+        fs::remove_file(branch.branch_path.join("remove.txt")).unwrap();
+        fs::write(branch.branch_path.join("blob.bin"), [0u8, 9, 9, 9]).unwrap();
+
+        let patch = store.diff_branch_patch("patch-try").unwrap();
+        assert!(patch
+            .contains("--- /dev/null\n+++ b/added.rs\n@@ -0,0 +1,1 @@\n+pub const N: u8 = 7;\n"));
+        assert!(patch.contains("Binary files a/blob.bin and b/blob.bin differ\n"));
+        assert!(patch.contains("--- a/lib.rs\n+++ b/lib.rs\n"));
+        assert!(patch.contains("-line2\n+line2-edited\n"));
+        assert!(patch.contains("--- a/remove.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-goodbye\n"));
 
         let _ = fs::remove_dir_all(&base);
     }

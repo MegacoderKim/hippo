@@ -139,6 +139,7 @@ pub fn run_coding_agent(
         runtime_dir,
         proxy_port: gateway.listen_addr().port(),
         guest_env,
+        timeout_secs: Some(60),
     };
 
     let tools = agent_tool_definitions();
@@ -317,7 +318,9 @@ fn execute_sandboxed_tool(name: &str, args: &Value, cfg: &SandboxExecConfig) -> 
             match run_in_sandbox(cfg, prog, &prog_args) {
                 Ok(res) => serde_json::json!({
                     "exit_code": res.exit_code,
+                    "timed_out": res.timed_out,
                     "kernel_enforced": res.kernel_enforced,
+                    "sandbox_backend": res.sandbox_backend,
                     "stdout": truncate_str(&res.stdout, 8_000),
                     "stderr": truncate_str(&res.stderr, 8_000),
                 })

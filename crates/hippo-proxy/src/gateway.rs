@@ -21,6 +21,7 @@ pub struct RunningGateway {
     listen_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     broker: Arc<Mutex<ZeroTrustBroker>>,
+    audit_jsonl_path: Option<PathBuf>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -31,6 +32,7 @@ impl RunningGateway {
         let listen_addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let broker = Arc::new(Mutex::new(broker));
+        let audit_jsonl_path = config.audit_jsonl_path.clone();
 
         let shutdown_bg = Arc::clone(&shutdown);
         let broker_bg = Arc::clone(&broker);
@@ -42,6 +44,7 @@ impl RunningGateway {
             listen_addr,
             shutdown,
             broker,
+            audit_jsonl_path,
             join_handle: Some(handle),
         })
     }
@@ -74,6 +77,55 @@ impl RunningGateway {
             .unwrap_or_default()
     }
 
+    /// Evaluates an outbound request directly against the live broker and persists the audit event
+    /// to `audit_jsonl_path` when configured.
+    pub fn evaluate_egress(
+        &self,
+        vm_id: &str,
+        target_host: &str,
+        outbound_material: &str,
+    ) -> EgressDecision {
+        let Ok(mut guard) = self.broker.lock() else {
+            return EgressDecision::BlockedDomain {
+                host: target_host.to_string(),
+            };
+        };
+        let decision = guard.evaluate_egress(vm_id, target_host, outbound_material);
+        if let (Some(audit_path), Some(last)) =
+            (&self.audit_jsonl_path, guard.audit_events().last())
+        {
+            let _ = append_audit_jsonl(audit_path, last);
+        }
+        decision
+    }
+
+    pub fn guest_safe_env(&self) -> Vec<(String, String)> {
+        self.broker
+            .lock()
+            .map(|b| b.guest_safe_env())
+            .unwrap_or_default()
+    }
+
+    pub fn has_secret_for(&self, env_var: &str) -> bool {
+        self.broker
+            .lock()
+            .map(|b| b.has_secret_for(env_var))
+            .unwrap_or(false)
+    }
+
+    /// Returns persisted audit events from `audit_jsonl_path` when present, falling back to the
+    /// in-memory broker audit log.
+    pub fn load_audit_events(&self) -> Vec<AuditEvent> {
+        if let Some(ref path) = self.audit_jsonl_path {
+            if let Ok(events) = read_audit_jsonl(path) {
+                if !events.is_empty() {
+                    return events;
+                }
+            }
+        }
+        self.snapshot_audit_events()
+    }
+
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.listen_addr);
@@ -101,6 +153,8 @@ fn accept_loop(
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
+                // On macOS/BSD, accepted sockets inherit O_NONBLOCK from the listener.
+                let _ = stream.set_nonblocking(false);
                 let broker_conn = Arc::clone(&broker);
                 let cfg = config.clone();
                 thread::spawn(move || {
@@ -295,7 +349,9 @@ fn handle_client(
             );
             stream.write_all(header.as_bytes())?;
             stream.write_all(&resp_body)?;
-            stream.flush()
+            stream.flush()?;
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            Ok(())
         }
         Err(e) => {
             let body = serde_json::json!({
@@ -471,6 +527,25 @@ fn append_audit_jsonl(path: &Path, event: &AuditEvent) -> io::Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     let line = serde_json::to_string(event).map_err(io::Error::other)?;
     writeln!(file, "{line}")
+}
+
+/// Reads append-only `AuditEvent` JSONL entries from disk, ignoring blank or malformed lines.
+pub fn read_audit_jsonl(path: &Path) -> io::Result<Vec<AuditEvent>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    let mut events = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
+            events.push(ev);
+        }
+    }
+    Ok(events)
 }
 
 fn write_json_response(

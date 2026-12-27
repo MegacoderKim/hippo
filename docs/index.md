@@ -23,7 +23,7 @@ Autonomous coding agents, IDE assistants, and multimodal computer-use agents exe
 
 - **Sub-200ms Copy-on-Write Branching (`hippo fork -n 4`):** Clones workspaces instantaneously via macOS APFS `clonefile(2)` and Linux `FICLONE` reflinks so parallel agents can race across isolated branches, inspect Git-style diffs (`hippo diff`), and merge safely with **3-way host-drift conflict checks** (`hippo apply`).
 - **Zero-Trust Host Credential Broker (`hippo-proxy`):** Raw API keys never enter guest RAM. Guests receive dummy `hippo_placeholder_*` tokens while `hippo-proxy` loads real secrets from the host system keychain, enforces strict domain egress allowlists, blocks cross-domain exfiltration, and injects auth headers at the outbound boundary.
-- **Native Model Context Protocol Server (`hippo mcp serve`):** Built-in JSON-RPC 2.0 stdio MCP server exposing `hippo_vm_boot`, `hippo_vm_fork`, `hippo_vm_branches`, `hippo_vm_diff`, `hippo_vm_apply`, `hippo_vm_discard`, `hippo_proxy_evaluate`, and `hippo_proxy_audit`.
+- **Native Model Context Protocol Server (`hippo mcp serve`):** Built-in JSON-RPC 2.0 stdio MCP server exposing `hippo_vm_boot`, `hippo_vm_fork`, `hippo_vm_exec`, `hippo_vm_branches`, `hippo_vm_diff`, `hippo_vm_apply`, `hippo_vm_discard`, `hippo_proxy_evaluate`, and `hippo_proxy_audit`.
 - **Hardened Multi-OS Rust Core:** Enforces `#![forbid(unsafe_code)]` across 7 of 8 crates in CI, isolating low-level hypervisor and filesystem FFI inside `<250` audited lines in `crates/hippo-vmm-sys`.
 
 ---

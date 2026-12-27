@@ -65,11 +65,13 @@ hippo branches [-w|--workspace <DIR>]
 
 ## `hippo diff`
 
-Computes a deterministic Git-style diff (`Added`, `Modified`, `Deleted`) between the host workspace and a tracked CoW branch.
+Computes a deterministic Git-style diff (`Added`, `Modified`, `Deleted`) or full unified patch between the host workspace and a tracked CoW branch.
 
 ```bash
-hippo diff <BRANCH> [-w|--workspace <DIR>]
+hippo diff <BRANCH> [-p|--patch] [-w|--workspace <DIR>]
 ```
+
+- `-p, --patch`: Render a full Git-style unified diff patch (`--- a/...`, `+++ b/...`) instead of a file-level summary.
 
 ---
 
@@ -97,10 +99,10 @@ hippo discard <BRANCH> [-w|--workspace <DIR>]
 
 ## `hippo run`
 
-Executes an arbitrary command inside an isolated Copy-on-Write branch with a scrubbed environment (zero host secrets), OS-enforced filesystem/network sandboxing (XNU Seatbelt on macOS), and the live `hippo-proxy` HTTP-to-HTTPS Zero-Trust Gateway.
+Executes an arbitrary command inside an isolated Copy-on-Write branch with a scrubbed environment (zero host secrets), OS-enforced filesystem/network sandboxing (XNU Seatbelt on macOS, Bubblewrap `bwrap` on Linux), optional timeout enforcement, and the live `hippo-proxy` HTTP-to-HTTPS Zero-Trust Gateway.
 
 ```bash
-hippo run [-b|--branch <NAME>] [-w|--workspace <DIR>] [--hippofile <PATH>] -- <COMMAND>...
+hippo run [-b|--branch <NAME>] [-w|--workspace <DIR>] [--hippofile <PATH>] [--timeout <SECS>] -- <COMMAND>...
 ```
 
 ---

@@ -47,11 +47,12 @@ Inspect the exact live JSON schemas anytime with `hippo mcp tools`:
 
 | Tool Name | Required Arguments | Description |
 | :--- | :--- | :--- |
-| `hippo_vm_boot` | *(none)* | Validates `Hippofile.toml`, enforces the 2-VM macOS guest host kernel limit, allocates a `virtio-vsock` CID, and returns safe guest placeholder env vars. |
+| `hippo_vm_boot` | *(none)* | Validates `Hippofile.toml`, enforces the 2-VM macOS guest host kernel limit, allocates a `virtio-vsock` CID, starts the live `hippo-proxy` gateway, and returns `proxy_url` + safe guest placeholder env vars. |
 | `hippo_vm_fork` | `prefix` (`branches` optional, `1..=32`) | Forks 1 or N parallel Copy-on-Write workspace branches in `.hippo-state/worktrees/` and records baseline file hashes. |
+| `hippo_vm_exec` | `branch_name` and `command` (or `program`, `args`, `timeout_secs`, `create_if_missing`) | Executes a command inside the isolated CoW branch with OS kernel sandboxing (macOS Seatbelt / Linux `bwrap`), scrubbed host secrets, timeout enforcement, and live `hippo-proxy` gateway routing. |
 | `hippo_vm_branches` | *(none)* | Lists all active CoW branches, whether native kernel CoW was used, and pending file change counts. |
-| `hippo_vm_diff` | `branch_name` | Computes deterministic `Added`, `Modified`, and `Deleted` file diffs between the branch and the host workspace. |
+| `hippo_vm_diff` | `branch_name` (`patch` optional bool) | Computes deterministic `Added`, `Modified`, and `Deleted` file diffs (and optional Git-style unified diff patch text) between the branch and the host workspace. |
 | `hippo_vm_apply` | `branch_name` (`force` optional) | Merges branch changes back into the host workspace after verifying zero host-drift conflicts against fork baseline hashes. |
 | `hippo_vm_discard` | `branch_name` | Deletes the isolated CoW branch worktree and metadata file. |
-| `hippo_proxy_evaluate` | `vm_id`, `target_host` (`outbound_material` optional) | Tests an outbound destination and header/payload against `hippo-proxy` zero-trust rules (injected secrets are always redacted). |
-| `hippo_proxy_audit` | *(none)* | Returns the append-only list of allowed and blocked outbound network/secret-injection `AuditEvent` records. |
+| `hippo_proxy_evaluate` | `vm_id`, `target_host` (`outbound_material` optional) | Evaluates an outbound destination and header/payload against the live `hippo-proxy` zero-trust broker (secrets stay redacted and events persist to `.hippo-state/audit.jsonl`). |
+| `hippo_proxy_audit` | *(none)* (`limit` optional, `1..=500`) | Returns the append-only outbound network & secret-injection `AuditEvent` records persisted in `.hippo-state/audit.jsonl`. |
