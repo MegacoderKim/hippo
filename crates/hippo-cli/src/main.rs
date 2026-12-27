@@ -181,6 +181,11 @@ enum Commands {
         #[command(subcommand)]
         action: SecretCommands,
     },
+    /// Run the standalone Zero-Trust HTTP/HTTPS proxy & secret-injection gateway
+    Proxy {
+        #[command(subcommand)]
+        action: ProxyCommands,
+    },
     /// Model Context Protocol (MCP) server & tool schema commands
     Mcp {
         #[command(subcommand)]
@@ -253,6 +258,20 @@ enum SecretCommands {
     Delete {
         /// Keychain service identifier to remove
         service: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProxyCommands {
+    /// Start the standalone hippo-proxy HTTP/CONNECT & zero-CA secret-injection gateway
+    Start {
+        /// Local loopback TCP port to listen on (0 for ephemeral port)
+        #[arg(short, long, default_value_t = 8080)]
+        port: u16,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, default_value = "Hippofile.toml")]
+        hippofile: PathBuf,
     },
 }
 
@@ -941,6 +960,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "Keychain delete helper is macOS-specific; unset HIPPO_HOST_SECRET_<ENV_VAR> on Linux/Windows."
                             .into(),
                     );
+                }
+            }
+        },
+        Commands::Proxy { action } => match action {
+            ProxyCommands::Start {
+                port,
+                workspace,
+                hippofile,
+            } => {
+                let spec = if hippofile.exists() {
+                    Hippofile::from_file(&hippofile)?
+                } else {
+                    Hippofile::synthesize_for_project(&workspace)
+                };
+                let secret_rules = spec.secrets.clone();
+                let allow_domains = spec.network.allow_domains.clone();
+                let broker = ZeroTrustBroker::from_system_vault(spec);
+                let state_dir = fs::canonicalize(&workspace)?.join(".hippo-state");
+                let audit_path = state_dir.join("audit.jsonl");
+
+                let bind_addr = format!("127.0.0.1:{port}");
+                let gateway = RunningGateway::start_on_addr(
+                    &bind_addr,
+                    broker,
+                    GatewayConfig {
+                        vm_id: "standalone-proxy".into(),
+                        audit_jsonl_path: Some(audit_path.clone()),
+                        allow_loopback_http_upstream: false,
+                    },
+                )?;
+
+                let url = gateway.base_url();
+                println!("Hippo Zero-Trust Proxy listening on {url}");
+                println!("Audit log     : {}", audit_path.display());
+                println!("Allow domains : {}", allow_domains.join(", "));
+                println!("\nExport in any sandbox or shell:");
+                println!("  export HTTP_PROXY={url}");
+                println!("  export HTTPS_PROXY={url}");
+                println!("  export NO_PROXY=127.0.0.1,localhost");
+                for rule in &secret_rules {
+                    println!("  export {}={}", rule.env_var, rule.placeholder);
+                    println!(
+                        "  export HIPPO_GATEWAY_{}={}",
+                        rule.env_var,
+                        gateway.https_gateway_url(&rule.inject_host, "")
+                    );
+                }
+                println!("\nPress Ctrl+C to stop.");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
                 }
             }
         },
