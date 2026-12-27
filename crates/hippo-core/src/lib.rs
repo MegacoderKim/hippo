@@ -66,7 +66,21 @@ pub struct Hippofile {
     pub workspace: WorkspaceConfig,
     pub network: NetworkPolicy,
     #[serde(default)]
+    pub rootfs: Option<RootfsConfig>,
+    #[serde(default)]
     pub secrets: Vec<SecretRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootfsConfig {
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub rootfs_path: Option<String>,
+    #[serde(default)]
+    pub guestd_path: Option<String>,
+    #[serde(default)]
+    pub vsock_port: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +229,7 @@ impl Hippofile {
                 default_policy: EgressDefault::Deny,
                 allow_domains: domains.into_iter().collect(),
             },
+            rootfs: None,
             secrets: vec![
                 SecretRule {
                     env_var: "AI_API_KEY".into(),
@@ -257,6 +272,26 @@ impl Hippofile {
             return Err(HippoError::Validation(
                 "macOS guests require engine = 'macos-vz' (libkrun boots Linux micro-VMs)".into(),
             ));
+        }
+        if let Some(ref rootfs) = self.rootfs {
+            let has_image = rootfs
+                .image
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_path = rootfs
+                .rootfs_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_image && !has_path {
+                return Err(HippoError::Validation(
+                    "[rootfs] requires at least one of 'image' or 'rootfs_path'".into(),
+                ));
+            }
+            if rootfs.vsock_port == Some(0) {
+                return Err(HippoError::Validation(
+                    "[rootfs] vsock_port must be greater than 0".into(),
+                ));
+            }
         }
         for s in &self.secrets {
             if !s.placeholder.starts_with("hippo_placeholder_") {
@@ -379,5 +414,48 @@ mod tests {
         assert!(!domain_matches_pattern("*.example.com", "example.com"));
         assert!(!domain_matches_pattern("*.example.com", "notexample.com"));
         assert!(!domain_matches_pattern("*.com", "evil.com"));
+    }
+
+    #[test]
+    fn parses_and_validates_optional_rootfs_section() {
+        let valid = r#"
+            name = "vm-rootfs"
+            guest_os = "linux"
+            engine = "libkrun"
+            vcpus = 2
+            memory_mib = 1024
+            [workspace]
+            host_path = "."
+            guest_mount = "/workspace"
+            mode = "cow"
+            [network]
+            default_policy = "deny"
+            allow_domains = []
+            [rootfs]
+            image = "ghcr.io/megacoderkim/hippo-linux-dev:latest"
+            guestd_path = "/usr/local/bin/hippo-guestd"
+            vsock_port = 5190
+        "#;
+        let parsed = Hippofile::parse(valid).unwrap();
+        let rootfs = parsed.rootfs.expect("rootfs parsed");
+        assert_eq!(rootfs.vsock_port, Some(5190));
+
+        let invalid = r#"
+            name = "bad-rootfs"
+            guest_os = "linux"
+            engine = "libkrun"
+            vcpus = 2
+            memory_mib = 1024
+            [workspace]
+            host_path = "."
+            guest_mount = "/workspace"
+            mode = "cow"
+            [network]
+            default_policy = "deny"
+            allow_domains = []
+            [rootfs]
+            vsock_port = 5190
+        "#;
+        assert!(Hippofile::parse(invalid).is_err());
     }
 }

@@ -2,13 +2,14 @@ use hippo_core::Hippofile;
 use hippo_proxy::gateway::{read_audit_jsonl, GatewayConfig, RunningGateway};
 use hippo_proxy::{EgressDecision, ZeroTrustBroker};
 use hippo_snap::BranchStore;
-use hippo_vmm::sandbox::{run_in_sandbox, SandboxExecConfig};
+use hippo_vmm::registry::VmRegistry;
+use hippo_vmm::sandbox::{probe_sandbox_backend, run_in_sandbox, SandboxExecConfig};
 use hippo_vmm::{LocalScheduler, VmBackend};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_PATCH_BYTES: usize = 64 * 1024;
@@ -66,6 +67,40 @@ pub fn builtin_mcp_tools() -> Vec<McpToolSpec> {
                     "create_if_missing": { "type": "boolean", "default": false, "description": "Automatically fork the CoW branch if it does not already exist" }
                 },
                 "required": ["branch_name"]
+            }),
+        },
+        McpToolSpec {
+            name: "hippo_vm_status",
+            description: "Inspect host virtualization/CoW/sandbox capabilities, live hippo-proxy gateway status, tracked VMs, and active CoW branches.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        McpToolSpec {
+            name: "hippo_vm_read_file",
+            description: "Read a UTF-8 text file safely confined inside a tracked Copy-on-Write branch (blocks path traversal, .git, and .hippo-state).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "branch_name": { "type": "string" },
+                    "path": { "type": "string", "description": "Path relative to the CoW branch root" }
+                },
+                "required": ["branch_name", "path"]
+            }),
+        },
+        McpToolSpec {
+            name: "hippo_vm_write_file",
+            description: "Create or overwrite a UTF-8 text file safely confined inside a tracked Copy-on-Write branch (host workspace stays untouched until hippo_vm_apply).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "branch_name": { "type": "string" },
+                    "path": { "type": "string", "description": "Path relative to the CoW branch root" },
+                    "content": { "type": "string" }
+                },
+                "required": ["branch_name", "path", "content"]
             }),
         },
         McpToolSpec {
@@ -308,18 +343,84 @@ impl McpServer {
     fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "hippo_vm_boot" => {
-                let vm = self
-                    .scheduler
-                    .boot(self.spec.clone())
+                let reg = VmRegistry::new(&self.workspace_dir).map_err(|e| e.to_string())?;
+                let persisted = reg
+                    .boot(self.spec.clone(), None, None)
                     .map_err(|e| e.to_string())?;
                 let backend = self.scheduler.backend_name();
                 let gw = self.ensure_gateway()?;
                 Ok(json!({
-                    "vm_id": vm.id,
-                    "vsock_cid": vm.vsock_cid,
+                    "vm_id": persisted.instance.id,
+                    "vsock_cid": persisted.instance.vsock_cid,
                     "backend": backend,
                     "proxy_url": gw.base_url(),
                     "guest_safe_env": gw.guest_safe_env(),
+                }))
+            }
+            "hippo_vm_status" => {
+                let caps = hippo_vmm_sys::probe_host_capabilities();
+                let reg = VmRegistry::new(&self.workspace_dir).map_err(|e| e.to_string())?;
+                let vms = reg.list().map_err(|e| e.to_string())?;
+                let store = BranchStore::new(&self.workspace_dir).map_err(|e| e.to_string())?;
+                let branches = store.list_branches().map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "host": {
+                        "os_arch": caps.os_arch,
+                        "backend": caps.backend_summary,
+                        "hardware_virt_available": caps.hardware_virt_available,
+                        "native_cow_fs": caps.native_cow_fs,
+                        "libkrun_library": caps.libkrun_library,
+                        "sandbox_backend": probe_sandbox_backend(),
+                    },
+                    "proxy_url": self.gateway.as_ref().map(|g| g.base_url()),
+                    "tracked_vms": vms.len(),
+                    "active_branches": branches.len(),
+                }))
+            }
+            "hippo_vm_read_file" => {
+                let branch_name = args
+                    .get("branch_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'branch_name'".to_string())?;
+                let rel = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'path'".to_string())?;
+                let store = BranchStore::new(&self.workspace_dir).map_err(|e| e.to_string())?;
+                let branch = store.load_branch(branch_name).map_err(|e| e.to_string())?;
+                let target = resolve_confined_path(&branch.branch_path, rel)?;
+                let content = fs::read_to_string(&target)
+                    .map_err(|e| format!("failed to read '{rel}': {e}"))?;
+                Ok(json!({
+                    "branch_name": branch_name,
+                    "path": rel,
+                    "content": truncate_str(&content, MAX_TOOL_OUTPUT_BYTES),
+                }))
+            }
+            "hippo_vm_write_file" => {
+                let branch_name = args
+                    .get("branch_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'branch_name'".to_string())?;
+                let rel = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'path'".to_string())?;
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'content'".to_string())?;
+                let store = BranchStore::new(&self.workspace_dir).map_err(|e| e.to_string())?;
+                let branch = store.load_branch(branch_name).map_err(|e| e.to_string())?;
+                let target = resolve_confined_path(&branch.branch_path, rel)?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                fs::write(&target, content).map_err(|e| format!("failed to write '{rel}': {e}"))?;
+                Ok(json!({
+                    "branch_name": branch_name,
+                    "path": rel,
+                    "bytes_written": content.len(),
                 }))
             }
             "hippo_vm_fork" => {
@@ -559,6 +660,29 @@ impl McpServer {
     }
 }
 
+fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err("absolute paths are not allowed; use paths relative to CoW branch".into());
+    }
+    let mut clean = root.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if part == ".git" || part == ".hippo-state" {
+                    return Err("access to .git and .hippo-state is restricted".into());
+                }
+                clean.push(part);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("path traversal ('..') outside CoW branch is denied".into());
+            }
+        }
+    }
+    Ok(clean)
+}
+
 fn truncate_str(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -625,6 +749,43 @@ mod tests {
         .unwrap();
         let _ = parse_tool_payload(&fork_resp);
 
+        // 4b. tools/call hippo_vm_write_file + hippo_vm_read_file + traversal denial + hippo_vm_status
+        let write_resp: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"hippo_vm_write_file","arguments":{"branch_name":"try","path":"notes/info.txt","content":"from-mcp-write\n"}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let write_payload = parse_tool_payload(&write_resp);
+        assert_eq!(write_payload["bytes_written"], 15);
+
+        let read_resp: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"hippo_vm_read_file","arguments":{"branch_name":"try","path":"notes/info.txt"}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let read_payload = parse_tool_payload(&read_resp);
+        assert_eq!(read_payload["content"], "from-mcp-write\n");
+
+        let escape_resp: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"hippo_vm_read_file","arguments":{"branch_name":"try","path":"../outside.txt"}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(escape_resp["result"]["isError"], true);
+
+        let status_resp: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"hippo_vm_status","arguments":{}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let status_payload = parse_tool_payload(&status_resp);
+        assert_eq!(status_payload["active_branches"], 1);
+        assert!(status_payload["host"]["sandbox_backend"].is_string());
+
         // 5. tools/call hippo_vm_exec edits file inside CoW sandbox (host untouched!)
         let exec_cmd = if cfg!(target_os = "windows") {
             "echo v2-from-mcp-exec> hello.txt"
@@ -667,7 +828,7 @@ mod tests {
         )
         .unwrap();
         let diff_payload = parse_tool_payload(&diff_resp);
-        assert_eq!(diff_payload["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(diff_payload["changes"].as_array().unwrap().len(), 2);
         let patch_text = diff_payload["patch"].as_str().unwrap();
         assert!(patch_text.contains("--- a/hello.txt\n+++ b/hello.txt\n"));
         assert!(patch_text.contains("-v1\n"));

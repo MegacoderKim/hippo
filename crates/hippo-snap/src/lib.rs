@@ -912,6 +912,11 @@ mod tests {
         let store = BranchStore::new(&base).unwrap();
         let branches = store.create_parallel_branches("agent", 2).unwrap();
         assert_eq!(branches.len(), 2);
+        #[cfg(target_os = "macos")]
+        assert!(
+            branches[0].used_native_cow && branches[1].used_native_cow,
+            "BranchStore forks into .hippo-state/worktrees must use native APFS clonefile(2)"
+        );
         assert_eq!(store.list_branches().unwrap().len(), 2);
 
         // Agent 1 edits app.rs and creates util.rs
