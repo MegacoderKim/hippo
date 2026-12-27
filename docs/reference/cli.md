@@ -142,10 +142,11 @@ hippo run [-b|--branch <NAME>] [-w|--workspace <DIR>] [--hippofile <PATH>] [--ti
 
 ## `hippo agent`
 
-Runs Hippo's built-in sandboxed coding agent loop through the Zero-Trust Proxy Gateway (`POST /https/<api_host><api_path>`), exposing confined workspace and sandboxed shell tools (`list_files`, `read_file`, `write_file`, `run_sandboxed_command`). Pass `-n <N>` to race multiple isolated CoW branches in parallel and `--verify "<CMD>"` to automatically verify and rank each branch.
+Runs Hippo's built-in sandboxed coding agent loop through the Zero-Trust Proxy Gateway (`POST /https/<api_host><api_path>`), exposing confined workspace and sandboxed shell tools (`list_files`, `search_files`, `read_file`, `edit_file`, `write_file`, `run_sandboxed_command`) with built-in provider presets (`openrouter`, `openai`, `gemini`, `ollama`) and automatic retry on transient `429`/`5xx` responses. Pass `-n <N>` to race multiple isolated CoW branches in parallel and `--verify "<CMD>"` to automatically verify and rank each branch.
 
 ```bash
 hippo agent "<PROMPT>" \
+  [--provider openrouter|openai|gemini|ollama] \
   [-m|--model <MODEL>] \
   [-b|--branch <NAME>] \
   [-n|--count <N>] \
