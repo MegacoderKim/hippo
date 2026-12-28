@@ -2,6 +2,23 @@
 
 All notable changes to Hippo are documented in this file.
 
+## [0.1.0-alpha.3] - 2026-12-28
+
+### Added
+- **Native `HTTP_PROXY` / `HTTPS_PROXY` Allowlist Tunneling (`hippo-proxy`, `hippo-vmm`, `hippo-cli`):**
+  - Implemented SSRF-hardened HTTPS `CONNECT` tunneling (port-443 enforcement, resolved-IP private/metadata/CGNAT/loopback/IPv4-mapped-IPv6 blocking, `CONNECT` header placeholder inspection) and RFC 9110 absolute-form `http(s)://` forward-proxy support.
+  - Auto-exported `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY=127.0.0.1,localhost` in all sandboxed executions so `cargo`, `npm`, `pip`, `uv`, `go`, `git`, and `curl` work natively without a MITM Root CA.
+  - Added standalone `hippo proxy start [-p|--port <PORT>]`.
+- **Zero-Docker OCI Rootfs Staging & Micro-VM Boot (`hippo-vmm`, `hippo-cli`):**
+  - Added OCI Registry HTTP API v2 image puller (Bearer token exchange, multi-arch `linux/arm64` & `linux/amd64` manifest selection), `.tar`/`.tar.gz` importer, `hippo-guestd` binary injector, `hippo rootfs status|pull|import|list|remove`, and `hippo vm boot --microvm`.
+- **CoW Branch Checkpoints & Instant Rollback (`hippo-snap`, `hippo-mcp`, `hippo-cli`):**
+  - Added zero-copy CoW branch checkpoints (`hippo checkpoint <BRANCH> <LABEL>`, `hippo rollback <BRANCH> <LABEL>`) and MCP tools `hippo_vm_checkpoint` & `hippo_vm_rollback`.
+- **Interactive Branch Review, MCP Daemon & Ergonomics (`hippo-mcp`, `hippo-cli`, `packaging`):**
+  - Added interactive CoW branch reviewer (`hippo review [BRANCH] [--summary]`) with patch preview, conflict-safe apply, apply+discard, and discard actions.
+  - Added `hippo mcp config --client generic|claude|cursor|vscode` snippet generator and multi-client `hippo mcp serve --unix <SOCK>` daemon mode.
+  - Added per-step latency and `prompt_tokens`/`completion_tokens`/`total_tokens` accounting to `hippo agent` and parallel race tables.
+  - Added dynamic shell completions (`hippo completions bash|zsh|fish`), POSIX one-line installer (`scripts/install.sh` with SHA-256 verification), and Homebrew formula template (`packaging/homebrew/hippo.rb`).
+
 ## [0.1.0-alpha.2] - 2026-12-27
 
 ### Added

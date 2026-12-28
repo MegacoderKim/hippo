@@ -1,7 +1,7 @@
 class Hippo < Formula
   desc "AI-first virtualization and hardware-isolated agent sandbox runtime"
   homepage "https://megacoderkim.github.io/hippo/"
-  version "0.1.0-alpha.2"
+  version "0.1.0-alpha.3"
   license "Apache-2.0"
 
   on_macos do

@@ -15,10 +15,10 @@ workspace = true
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true
-hippo-core = { version = "0.1.0-alpha.2", path = "../hippo-core" }
-hippo-guestd = { version = "0.1.0-alpha.2", path = "../hippo-guestd" }
-hippo-vmm-sys = { version = "0.1.0-alpha.2", path = "../hippo-vmm-sys" }
-hippo-vmm = { version = "0.1.0-alpha.2", path = "../hippo-vmm" }
-hippo-snap = { version = "0.1.0-alpha.2", path = "../hippo-snap" }
-hippo-proxy = { version = "0.1.0-alpha.2", path = "../hippo-proxy" }
-hippo-mcp = { version = "0.1.0-alpha.2", path = "../hippo-mcp" }
+hippo-core = { version = "0.1.0-alpha.3", path = "../hippo-core" }
+hippo-guestd = { version = "0.1.0-alpha.3", path = "../hippo-guestd" }
+hippo-vmm-sys = { version = "0.1.0-alpha.3", path = "../hippo-vmm-sys" }
+hippo-vmm = { version = "0.1.0-alpha.3", path = "../hippo-vmm" }
+hippo-snap = { version = "0.1.0-alpha.3", path = "../hippo-snap" }
+hippo-proxy = { version = "0.1.0-alpha.3", path = "../hippo-proxy" }
+hippo-mcp = { version = "0.1.0-alpha.3", path = "../hippo-mcp" }

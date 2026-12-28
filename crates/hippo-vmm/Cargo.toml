@@ -9,8 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-hippo-core = { version = "0.1.0-alpha.2", path = "../hippo-core" }
-hippo-guestd = { version = "0.1.0-alpha.2", path = "../hippo-guestd" }
-hippo-vmm-sys = { version = "0.1.0-alpha.2", path = "../hippo-vmm-sys" }
+hippo-core = { version = "0.1.0-alpha.3", path = "../hippo-core" }
+hippo-guestd = { version = "0.1.0-alpha.3", path = "../hippo-guestd" }
+hippo-vmm-sys = { version = "0.1.0-alpha.3", path = "../hippo-vmm-sys" }
 serde.workspace = true
 serde_json.workspace = true
