@@ -1,5 +1,6 @@
 mod agent;
 mod completions;
+mod review;
 
 use agent::{
     ensure_provider_policy, run_coding_agent, run_parallel_coding_agents, AgentRunOptions,
@@ -23,6 +24,7 @@ use hippo_vmm::rootfs::{
 };
 use hippo_vmm::sandbox::{run_in_sandbox, SandboxExecConfig};
 use hippo_vmm::VmState;
+use review::{render_mcp_client_config, run_branch_review, McpClientKind};
 use std::fs;
 use std::path::PathBuf;
 
@@ -76,6 +78,16 @@ enum Commands {
         /// Show full Git-style unified diff patch instead of file summary
         #[arg(short, long)]
         patch: bool,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Interactively inspect patches and apply or discard modified CoW branches
+    Review {
+        /// Optional branch name (omit to review all tracked branches with pending changes)
+        branch: Option<String>,
+        /// Print summaries and unified patches non-interactively without prompting
+        #[arg(long)]
+        summary: bool,
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
     },
@@ -366,6 +378,17 @@ enum McpCommands {
     },
     /// Print built-in MCP tool schemas as JSON
     Tools,
+    /// Print ready-to-paste MCP client configuration JSON for Claude, Cursor, VS Code, or generic hosts
+    Config {
+        #[arg(long, value_enum, default_value_t = McpClientKind::Generic)]
+        client: McpClientKind,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        hippofile: Option<PathBuf>,
+        #[arg(long)]
+        unix: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -504,6 +527,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("{:?}\t{}", c.kind, c.relative_path);
                     }
                 }
+            }
+        }
+        Commands::Review {
+            branch,
+            summary,
+            workspace,
+        } => {
+            let store = BranchStore::new(&workspace)?;
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            let stats =
+                run_branch_review(&store, branch.as_deref(), summary, &mut reader, &mut writer)?;
+            if stats.reviewed > 0 && !summary {
+                println!(
+                    "\nReviewed {} branch(es): {} applied, {} discarded, {} skipped.",
+                    stats.reviewed, stats.applied, stats.discarded, stats.skipped
+                );
             }
         }
         Commands::Apply {
@@ -1339,6 +1381,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             McpCommands::Tools => {
                 let tools = hippo_mcp::builtin_mcp_tools();
                 println!("{}", serde_json::to_string_pretty(&tools)?);
+            }
+            McpCommands::Config {
+                client,
+                workspace,
+                hippofile,
+                unix,
+            } => {
+                let ws_canon = fs::canonicalize(&workspace)?;
+                let hf_canon = hippofile.map(|p| fs::canonicalize(&p).unwrap_or(p));
+                let cfg = render_mcp_client_config(
+                    client,
+                    &ws_canon,
+                    hf_canon.as_deref(),
+                    unix.as_deref(),
+                );
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
             }
         },
         Commands::Completions { shell } => {

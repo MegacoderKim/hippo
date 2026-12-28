@@ -75,6 +75,16 @@ hippo diff <BRANCH> [-p|--patch] [-w|--workspace <DIR>]
 
 ---
 
+## `hippo review`
+
+Interactively reviews a specific branch (or all dirty branches from a parallel race), letting you preview unified patches, apply (with conflict checks), apply + discard, or discard each branch.
+
+```bash
+hippo review [BRANCH] [--summary] [-w|--workspace <DIR>]
+```
+
+---
+
 ## `hippo apply`
 
 Atomically applies changes from `<BRANCH>` back to the host workspace after verifying no modified/deleted files drifted on the host since the branch was forked.
@@ -242,6 +252,9 @@ hippo mcp serve --unix /tmp/hippo-mcp.sock [-w|--workspace <DIR>] [--hippofile <
 
 # Dump MCP tool schemas as formatted JSON
 hippo mcp tools
+
+# Generate ready-to-paste MCP client config JSON (generic, claude, cursor, vscode)
+hippo mcp config --client cursor [-w|--workspace <DIR>] [--hippofile <PATH>]
 ```
 
 ---
