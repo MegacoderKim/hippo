@@ -16,6 +16,10 @@ pub enum SnapError {
     InvalidBranchName(String),
     #[error("branch '{0}' not found in .hippo-state")]
     BranchNotFound(String),
+    #[error("checkpoint '{label}' already exists for branch '{branch}'")]
+    CheckpointAlreadyExists { branch: String, label: String },
+    #[error("checkpoint '{label}' not found for branch '{branch}'")]
+    CheckpointNotFound { branch: String, label: String },
     #[error("host workspace conflict on {0:?}: host files changed after fork (pass --force to overwrite)")]
     HostConflict(Vec<String>),
 }
@@ -52,6 +56,15 @@ pub struct ApplyReport {
     pub deleted: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchCheckpoint {
+    pub branch_name: String,
+    pub label: String,
+    pub checkpoint_path: PathBuf,
+    pub used_native_cow: bool,
+    pub created_unix_secs: u64,
+}
+
 /// Manages `.hippo-state/branches/*.json` and `.hippo-state/worktrees/*` for N-way parallel
 /// Copy-on-Write agent forks, diffing, 3-way conflict-checked merging, and cleanup.
 pub struct BranchStore {
@@ -79,6 +92,19 @@ impl BranchStore {
 
     fn meta_file(&self, name: &str) -> PathBuf {
         self.branches_meta_dir().join(format!("{name}.json"))
+    }
+
+    fn checkpoints_branch_dir(&self, branch_name: &str) -> PathBuf {
+        self.state_root.join("checkpoints").join(branch_name)
+    }
+
+    fn checkpoint_meta_file(&self, branch_name: &str, label: &str) -> PathBuf {
+        self.checkpoints_branch_dir(branch_name)
+            .join(format!("{label}.json"))
+    }
+
+    fn checkpoint_tree_dir(&self, branch_name: &str, label: &str) -> PathBuf {
+        self.checkpoints_branch_dir(branch_name).join(label)
     }
 
     pub fn create_branch(&self, name: &str) -> Result<WorkspaceBranch, SnapError> {
@@ -329,7 +355,135 @@ impl BranchStore {
         if meta.exists() {
             fs::remove_file(meta)?;
         }
+        let ckpts = self.checkpoints_branch_dir(name);
+        if ckpts.exists() {
+            let _ = fs::remove_dir_all(ckpts);
+        }
         Ok(())
+    }
+
+    /// Saves an instantaneous Copy-on-Write checkpoint of a tracked branch's current state
+    /// under `.hippo-state/checkpoints/<branch>/<label>`.
+    pub fn create_checkpoint(
+        &self,
+        branch_name: &str,
+        label: &str,
+    ) -> Result<BranchCheckpoint, SnapError> {
+        validate_branch_name(branch_name)?;
+        validate_branch_name(label)?;
+        let branch = self.load_branch(branch_name)?;
+
+        let ckpt_dir = self.checkpoint_tree_dir(branch_name, label);
+        let ckpt_meta = self.checkpoint_meta_file(branch_name, label);
+        if ckpt_dir.exists() || ckpt_meta.exists() {
+            return Err(SnapError::CheckpointAlreadyExists {
+                branch: branch_name.to_string(),
+                label: label.to_string(),
+            });
+        }
+        fs::create_dir_all(self.checkpoints_branch_dir(branch_name))?;
+
+        let used_native_cow =
+            match hippo_vmm_sys::try_native_cow_clone(&branch.branch_path, &ckpt_dir) {
+                Ok(()) => true,
+                Err(_) => {
+                    copy_dir_fallback(&branch.branch_path, &ckpt_dir)?;
+                    false
+                }
+            };
+
+        let created_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let ckpt = BranchCheckpoint {
+            branch_name: branch_name.to_string(),
+            label: label.to_string(),
+            checkpoint_path: ckpt_dir,
+            used_native_cow,
+            created_unix_secs,
+        };
+        fs::write(&ckpt_meta, serde_json::to_vec_pretty(&ckpt)?)?;
+        Ok(ckpt)
+    }
+
+    /// Lists all saved checkpoints for `branch_name` sorted chronologically then by label.
+    pub fn list_checkpoints(&self, branch_name: &str) -> Result<Vec<BranchCheckpoint>, SnapError> {
+        let _ = self.load_branch(branch_name)?;
+        let dir = self.checkpoints_branch_dir(branch_name);
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                let raw = fs::read_to_string(&p)?;
+                let ckpt: BranchCheckpoint = serde_json::from_str(&raw)?;
+                out.push(ckpt);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.created_unix_secs
+                .cmp(&b.created_unix_secs)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        Ok(out)
+    }
+
+    /// Restores a tracked branch worktree back to a saved checkpoint while preserving the
+    /// branch's fork baseline hashes and keeping the checkpoint reusable.
+    pub fn rollback_to_checkpoint(
+        &self,
+        branch_name: &str,
+        label: &str,
+    ) -> Result<BranchCheckpoint, SnapError> {
+        validate_branch_name(branch_name)?;
+        validate_branch_name(label)?;
+        let branch = self.load_branch(branch_name)?;
+        let ckpt_meta = self.checkpoint_meta_file(branch_name, label);
+        if !ckpt_meta.exists() {
+            return Err(SnapError::CheckpointNotFound {
+                branch: branch_name.to_string(),
+                label: label.to_string(),
+            });
+        }
+        let ckpt: BranchCheckpoint = serde_json::from_str(&fs::read_to_string(&ckpt_meta)?)?;
+        if !ckpt.checkpoint_path.exists() {
+            return Err(SnapError::CheckpointNotFound {
+                branch: branch_name.to_string(),
+                label: label.to_string(),
+            });
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging = self.worktrees_dir().join(format!(
+            ".{}.rollback-{}-{}",
+            branch_name,
+            std::process::id(),
+            nanos
+        ));
+
+        let clone_res = match hippo_vmm_sys::try_native_cow_clone(&ckpt.checkpoint_path, &staging) {
+            Ok(()) => Ok(()),
+            Err(_) => copy_dir_fallback(&ckpt.checkpoint_path, &staging),
+        };
+        if let Err(err) = clone_res {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err.into());
+        }
+
+        let expected_prefix = self.worktrees_dir();
+        if branch.branch_path.starts_with(&expected_prefix) && branch.branch_path.exists() {
+            fs::remove_dir_all(&branch.branch_path)?;
+        }
+        fs::rename(&staging, &branch.branch_path)?;
+        Ok(ckpt)
     }
 
     /// Discards tracked branches with zero pending changes (or all tracked branches when
@@ -1065,6 +1219,46 @@ mod tests {
         let pruned_all = store.prune_branches(true).unwrap();
         assert_eq!(pruned_all, vec!["dirty-b".to_string()]);
         assert!(store.list_branches().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn branch_checkpoints_save_list_rollback_and_cleanup_on_discard() {
+        let base = std::env::temp_dir().join(format!("hippo-ckpt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("app.rs"), "pub const V: i32 = 1;\n").unwrap();
+
+        let store = BranchStore::new(&base).unwrap();
+        let branch = store.create_branch("feat").unwrap();
+
+        // Step 1: working edit + checkpoint "good-v2"
+        fs::write(branch.branch_path.join("app.rs"), "pub const V: i32 = 2;\n").unwrap();
+        fs::write(branch.branch_path.join("helper.rs"), "pub fn ok() {}\n").unwrap();
+        let ckpt = store.create_checkpoint("feat", "good-v2").unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(ckpt.used_native_cow);
+        assert_eq!(store.list_checkpoints("feat").unwrap().len(), 1);
+        assert!(store.create_checkpoint("feat", "good-v2").is_err());
+
+        // Step 2: destructive broken edit
+        fs::write(branch.branch_path.join("app.rs"), "BROKEN SYNTAX\n").unwrap();
+        fs::write(branch.branch_path.join("junk.txt"), "delete me\n").unwrap();
+
+        // Step 3: rollback to "good-v2" restores exact checkpoint state and preserves baseline diff
+        store.rollback_to_checkpoint("feat", "good-v2").unwrap();
+        assert_eq!(
+            fs::read_to_string(branch.branch_path.join("app.rs")).unwrap(),
+            "pub const V: i32 = 2;\n"
+        );
+        assert!(branch.branch_path.join("helper.rs").exists());
+        assert!(!branch.branch_path.join("junk.txt").exists());
+        assert_eq!(store.diff_branch("feat").unwrap().len(), 2);
+
+        // Step 4: checkpoint remains reusable and is cleaned up when branch is discarded
+        store.discard_branch("feat").unwrap();
+        assert!(!base.join(".hippo-state/checkpoints/feat").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

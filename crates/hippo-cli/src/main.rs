@@ -97,6 +97,24 @@ enum Commands {
         #[arg(short, long, default_value = ".")]
         workspace: PathBuf,
     },
+    /// Save or list instant Copy-on-Write checkpoints inside a tracked branch
+    Checkpoint {
+        branch: String,
+        /// Checkpoint label to create (omit with --list to list checkpoints)
+        label: Option<String>,
+        /// List saved checkpoints for this branch
+        #[arg(short, long)]
+        list: bool,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Roll back a tracked CoW branch to a previously saved checkpoint label
+    Rollback {
+        branch: String,
+        label: String,
+        #[arg(short, long, default_value = ".")]
+        workspace: PathBuf,
+    },
     /// Clean up unchanged CoW branches (or --all) and stopped VM records in .hippo-state
     Prune {
         /// Also remove branches that have unmerged file changes
@@ -509,6 +527,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let store = BranchStore::new(&workspace)?;
             store.discard_branch(&branch)?;
             println!("Discarded branch '{branch}'.");
+        }
+        Commands::Checkpoint {
+            branch,
+            label,
+            list,
+            workspace,
+        } => {
+            let store = BranchStore::new(&workspace)?;
+            if list || label.is_none() {
+                let ckpts = store.list_checkpoints(&branch)?;
+                if ckpts.is_empty() {
+                    println!("No checkpoints saved for branch '{branch}'.");
+                } else {
+                    println!("{:<24} {:<6} PATH", "LABEL", "COW");
+                    for c in ckpts {
+                        println!(
+                            "{:<24} {:<6} {}",
+                            c.label,
+                            c.used_native_cow,
+                            c.checkpoint_path.display()
+                        );
+                    }
+                }
+            } else if let Some(lbl) = label {
+                let ckpt = store.create_checkpoint(&branch, &lbl)?;
+                println!(
+                    "Saved checkpoint '{}' for branch '{}' (native CoW: {})",
+                    ckpt.label, ckpt.branch_name, ckpt.used_native_cow
+                );
+            }
+        }
+        Commands::Rollback {
+            branch,
+            label,
+            workspace,
+        } => {
+            let store = BranchStore::new(&workspace)?;
+            let ckpt = store.rollback_to_checkpoint(&branch, &label)?;
+            println!(
+                "Rolled back branch '{}' to checkpoint '{}'.",
+                ckpt.branch_name, ckpt.label
+            );
         }
         Commands::Prune { all, workspace } => {
             let store = BranchStore::new(&workspace)?;
