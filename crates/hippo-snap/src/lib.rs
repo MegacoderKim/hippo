@@ -1237,6 +1237,7 @@ mod tests {
         fs::write(branch.branch_path.join("app.rs"), "pub const V: i32 = 2;\n").unwrap();
         fs::write(branch.branch_path.join("helper.rs"), "pub fn ok() {}\n").unwrap();
         let ckpt = store.create_checkpoint("feat", "good-v2").unwrap();
+        assert_eq!(ckpt.label, "good-v2");
         #[cfg(target_os = "macos")]
         assert!(ckpt.used_native_cow);
         assert_eq!(store.list_checkpoints("feat").unwrap().len(), 1);
