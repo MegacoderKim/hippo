@@ -4,6 +4,14 @@ Hippo includes a built-in **Model Context Protocol (MCP)** server (`hippo mcp se
 
 ## Client Configuration
 
+Generate a ready-to-paste config snippet with absolute workspace paths anytime via:
+
+```bash
+hippo mcp config --client claude
+hippo mcp config --client cursor
+hippo mcp config --client vscode
+```
+
 === "Standard MCP Client (`mcp_config.json`)"
 
     Add `hippo` to any MCP-compatible CLI agent or IDE assistant configuration:
