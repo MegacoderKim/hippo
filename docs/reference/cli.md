@@ -90,10 +90,27 @@ hippo apply <BRANCH> [--force] [-d|--discard] [-w|--workspace <DIR>]
 
 ## `hippo discard`
 
-Deletes a tracked branch's worktree under `.hippo-state/worktrees/<BRANCH>` and removes its metadata entry.
+Deletes a tracked branch's worktree under `.hippo-state/worktrees/<BRANCH>` and removes its metadata entry and saved checkpoints.
 
 ```bash
 hippo discard <BRANCH> [-w|--workspace <DIR>]
+```
+
+---
+
+## `hippo checkpoint` & `hippo rollback`
+
+Saves instantaneous Copy-on-Write checkpoints inside a tracked branch and rolls the branch back cleanly without losing its fork baseline.
+
+```bash
+# Save a named CoW checkpoint
+hippo checkpoint <BRANCH> <LABEL> [-w|--workspace <DIR>]
+
+# List saved checkpoints for a branch
+hippo checkpoint <BRANCH> --list [-w|--workspace <DIR>]
+
+# Roll back the branch to a saved checkpoint
+hippo rollback <BRANCH> <LABEL> [-w|--workspace <DIR>]
 ```
 
 ---

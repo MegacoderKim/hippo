@@ -56,6 +56,8 @@ Inspect the exact live JSON schemas anytime with `hippo mcp tools`:
 | `hippo_vm_branches` | *(none)* | Lists all active CoW branches, whether native kernel CoW was used, and pending file change counts. |
 | `hippo_vm_diff` | `branch_name` (`patch` optional bool) | Computes deterministic `Added`, `Modified`, and `Deleted` file diffs (and optional Git-style unified diff patch text) between the branch and the host workspace. |
 | `hippo_vm_apply` | `branch_name` (`force` optional) | Merges branch changes back into the host workspace after verifying zero host-drift conflicts against fork baseline hashes. |
-| `hippo_vm_discard` | `branch_name` | Deletes the isolated CoW branch worktree and metadata file. |
+| `hippo_vm_checkpoint` | `branch_name`, `label` | Saves an instantaneous Copy-on-Write checkpoint inside a tracked branch for safe rollback. |
+| `hippo_vm_rollback` | `branch_name`, `label` | Restores a tracked CoW branch back to a saved checkpoint label while keeping the checkpoint reusable. |
+| `hippo_vm_discard` | `branch_name` | Deletes the isolated CoW branch worktree, checkpoints, and metadata file. |
 | `hippo_proxy_evaluate` | `vm_id`, `target_host` (`outbound_material` optional) | Evaluates an outbound destination and header/payload against the live `hippo-proxy` zero-trust broker (secrets stay redacted and events persist to `.hippo-state/audit.jsonl`). |
 | `hippo_proxy_audit` | *(none)* (`limit` optional, `1..=500`) | Returns the append-only outbound network & secret-injection `AuditEvent` records persisted in `.hippo-state/audit.jsonl`. |

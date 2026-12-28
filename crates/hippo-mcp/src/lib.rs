@@ -137,6 +137,30 @@ pub fn builtin_mcp_tools() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            name: "hippo_vm_checkpoint",
+            description: "Save an instant Copy-on-Write checkpoint inside a tracked branch so the agent can roll back safely if a later edit fails.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "branch_name": { "type": "string" },
+                    "label": { "type": "string", "description": "Checkpoint label (ASCII alphanumeric, '-', '_')" }
+                },
+                "required": ["branch_name", "label"]
+            }),
+        },
+        McpToolSpec {
+            name: "hippo_vm_rollback",
+            description: "Roll back a tracked Copy-on-Write branch to a previously saved checkpoint label.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "branch_name": { "type": "string" },
+                    "label": { "type": "string" }
+                },
+                "required": ["branch_name", "label"]
+            }),
+        },
+        McpToolSpec {
             name: "hippo_vm_discard",
             description: "Discard and clean up an isolated Copy-on-Write workspace branch.",
             input_schema: json!({
@@ -610,6 +634,39 @@ impl McpServer {
                     .map_err(|e| e.to_string())?;
                 Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
             }
+            "hippo_vm_checkpoint" => {
+                let branch = args
+                    .get("branch_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'branch_name'".to_string())?;
+                let label = args
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'label'".to_string())?;
+                let store = BranchStore::new(&self.workspace_dir).map_err(|e| e.to_string())?;
+                let ckpt = store
+                    .create_checkpoint(branch, label)
+                    .map_err(|e| e.to_string())?;
+                Ok(serde_json::to_value(ckpt).map_err(|e| e.to_string())?)
+            }
+            "hippo_vm_rollback" => {
+                let branch = args
+                    .get("branch_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'branch_name'".to_string())?;
+                let label = args
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'label'".to_string())?;
+                let store = BranchStore::new(&self.workspace_dir).map_err(|e| e.to_string())?;
+                let ckpt = store
+                    .rollback_to_checkpoint(branch, label)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "rolled_back_branch": ckpt.branch_name,
+                    "label": ckpt.label,
+                }))
+            }
             "hippo_vm_discard" => {
                 let branch = args
                     .get("branch_name")
@@ -846,6 +903,42 @@ mod tests {
         .unwrap();
         let read_payload = parse_tool_payload(&read_resp);
         assert_eq!(read_payload["content"], "from-mcp-write\n");
+
+        // Checkpoint -> overwrite -> rollback restores checkpoint cleanly!
+        let ckpt_resp: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"hippo_vm_checkpoint","arguments":{"branch_name":"try","label":"before-bad-edit"}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let _ = parse_tool_payload(&ckpt_resp);
+
+        let bad_write: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"hippo_vm_write_file","arguments":{"branch_name":"try","path":"notes/info.txt","content":"broken\n"}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let _ = parse_tool_payload(&bad_write);
+
+        let rb_resp: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"hippo_vm_rollback","arguments":{"branch_name":"try","label":"before-bad-edit"}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let _ = parse_tool_payload(&rb_resp);
+
+        let verify_read: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":38,"method":"tools/call","params":{"name":"hippo_vm_read_file","arguments":{"branch_name":"try","path":"notes/info.txt"}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_tool_payload(&verify_read)["content"],
+            "from-mcp-write\n"
+        );
 
         let escape_resp: Value = serde_json::from_str(
             &server
